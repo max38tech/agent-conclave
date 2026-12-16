@@ -1,0 +1,194 @@
+import { beforeEach, describe, expect, it } from "vitest";
+import { resolveActor } from "@/lib/auth";
+import { HttpError } from "@/lib/errors";
+import { getStore } from "@/lib/get-store";
+import { handleMcp, MCP_INSTRUCTIONS } from "@/lib/mcp";
+import { MemoryStore } from "@/lib/memory-store";
+import { ConclaveService } from "@/lib/service";
+import { hashToken } from "@/lib/tokens";
+import type { Actor } from "@/lib/types";
+
+const shawn: Actor = { id: "human-admin", name: "Shawn", role: "admin", kind: "human" };
+const noHuman = async () => { throw new Error("no firebase in tests"); };
+const status = async (p: Promise<unknown>) => {
+  try { await p; return 0; } catch (e) { return e instanceof HttpError ? e.status : -1; }
+};
+
+let store: MemoryStore, service: ConclaveService, clock: Date;
+beforeEach(async () => {
+  store = new MemoryStore();
+  clock = new Date("2026-12-16T13:00:00.000Z");
+  service = new ConclaveService(store, () => clock);
+  await service.ensureSeed();
+});
+async function makeAgent(name: string, role: "admin" | "editor" = "editor") {
+  const { agent, token } = await service.issueAgentToken(shawn, { name, role });
+  const actor = await resolveActor(token, store, noHuman, {});
+  return { agent, token, actor };
+}
+
+describe("seeding", () => {
+  it("seeds exactly the three top-level categories, idempotently", async () => {
+    await service.ensureSeed(); await service.ensureSeed();
+    const cats = await service.listCategories();
+    expect(cats.map((c) => c.id)).toEqual(["personal", "iteratori", "thumb-goblin-games"]);
+    expect(cats.map((c) => c.name)).toEqual(["Personal", "Iteratori", "Thumb Goblin Games"]);
+  });
+});
+
+describe("auth", () => {
+  it("denies unauthenticated, unknown and revoked tokens", async () => {
+    expect(await status(resolveActor(null, store, noHuman, {}))).toBe(401);
+    expect(await status(resolveActor("ac_notarealtoken", store, noHuman, {}))).toBe(401);
+    const { agent, token } = await makeAgent("Scout");
+    expect((await resolveActor(token, store, noHuman, {})).name).toBe("Scout");
+    await service.revokeAgent(shawn, agent.id);
+    expect(await status(resolveActor(token, store, noHuman, {}))).toBe(401);
+  });
+  it("human must be on the ADMIN_EMAILS allowlist", async () => {
+    const env = { ADMIN_EMAILS: "owner@example.com", ADMIN_DISPLAY_NAME: "Shawn" };
+    expect(await status(resolveActor("jwt", store, async () => ({ email: "other@example.com" }), env))).toBe(403);
+    const actor = await resolveActor("jwt", store, async () => ({ email: "Owner@example.com" }), env);
+    expect(actor).toMatchObject({ name: "Shawn", role: "admin", kind: "human" });
+  });
+  it("stores only the token hash, never plaintext (record, listing or activity)", async () => {
+    const { token, agent } = await makeAgent("Ares", "admin");
+    expect(token.startsWith("ac_")).toBe(true);
+    expect(token.length).toBeGreaterThan(40);
+    const record = await store.getAgent(agent.id);
+    expect(record!.tokenHash).toBe(hashToken(token));
+    expect(JSON.stringify(record)).not.toContain(token);
+    expect(JSON.stringify(await service.listAgents(shawn))).not.toContain(hashToken(token));
+    expect(JSON.stringify(await service.listActivity())).not.toContain(token);
+    expect(JSON.stringify(await service.listActivity())).not.toContain(hashToken(token));
+  });
+  it("production without Firebase fails closed; memory refused in production", () => {
+    expect(() => getStore({ NODE_ENV: "production" })).toThrowError(expect.objectContaining({ status: 503 }));
+    expect(() => getStore({ NODE_ENV: "production", CONCLAVE_STORE: "memory" }))
+      .toThrowError(expect.objectContaining({ status: 503 }));
+  });
+});
+
+describe("roles", () => {
+  it("editor can read/create/update but cannot do admin actions", async () => {
+    const { actor: editor } = await makeAgent("Scout");
+    const p = await service.createProject(editor, { title: "Test widget", categoryId: "iteratori" });
+    expect(await service.listProjects()).toHaveLength(1);
+    expect(await status(service.createCategory(editor, { name: "Nope" }))).toBe(403);
+    expect(await status(service.archiveProject(editor, p.id))).toBe(403);
+    expect(await status(service.issueAgentToken(editor, { name: "Evil" }))).toBe(403);
+    expect(await status(service.listAgents(editor))).toBe(403);
+    expect(await status(service.updateProject(editor, p.id, { status: "archived" }))).toBe(403);
+  });
+  it("admin-role agents see token metadata but cannot mint or revoke tokens", async () => {
+    const { actor: adminAgent } = await makeAgent("Ares", "admin");
+    const { agent: other } = await makeAgent("Scout");
+    expect((await service.listAgents(adminAgent)).length).toBe(2); // metadata only, no hashes
+    expect(await status(service.issueAgentToken(adminAgent, { name: "Sibling" }))).toBe(403);
+    expect(await status(service.revokeAgent(adminAgent, other.id))).toBe(403);
+  });
+  it("identity cannot be spoofed through tool arguments", async () => {
+    const { actor } = await makeAgent("Scout");
+    const p = await service.createProject(actor, { title: "Spoof attempt", categoryId: "personal", createdBy: "Shawn", author: "Shawn", name: "Shawn" });
+    expect(p.createdBy).toBe("Scout");
+  });
+});
+
+describe("projects", () => {
+  it("blocks duplicates with 409 + existing id; search finds the existing record", async () => {
+    const { actor } = await makeAgent("Scout");
+    const p = await service.createProject(actor, { title: "Hive Dashboard!", categoryId: "iteratori", summary: "Beehive telemetry" });
+    let err: HttpError | undefined;
+    try { await service.createProject(shawn, { title: "hive dashboard", categoryId: "iteratori" }); }
+    catch (e) { err = e as HttpError; }
+    expect(err?.status).toBe(409);
+    expect(err?.extra.existingId).toBe(p.id);
+    expect((await service.searchProjects("beehive")).map((x) => x.id)).toEqual([p.id]);
+    // Same title under a different subcategory is a different record.
+    await service.createProject(actor, { title: "Hive Dashboard", categoryId: "iteratori", subcategory: "v2" });
+    expect(await service.listProjects({ categoryId: "iteratori" })).toHaveLength(2);
+  });
+  it("create + update are timestamped, attributed, versioned and logged", async () => {
+    const { actor } = await makeAgent("Ares", "admin");
+    const p = await service.createProject(actor, { title: "Conclave", categoryId: "iteratori", plan: "Build it", links: ["https://example.com/repo"] });
+    expect(p).toMatchObject({ version: 1, createdBy: "Ares", createdAt: clock.toISOString() });
+    clock = new Date("2026-12-16T15:30:00.000Z");
+    const updated = await service.updateProject(shawn, p.id, { done: "Built", nextSteps: "Deploy", status: "blocked" }, 1);
+    expect(updated).toMatchObject({ version: 2, updatedBy: "Shawn", updatedAt: clock.toISOString(), status: "blocked" });
+    const activity = await service.listActivity();
+    const update = activity.find((a) => a.action === "project.update")!;
+    expect(update).toMatchObject({ actorName: "Shawn", actorRole: "admin", at: clock.toISOString() });
+    expect(update.changedFields.sort()).toEqual(["done", "nextSteps", "status"]);
+    expect(activity.some((a) => a.action === "project.create" && a.actorName === "Ares")).toBe(true);
+  });
+  it("rejects stale expectedVersion with 409", async () => {
+    const p = await service.createProject(shawn, { title: "Race", categoryId: "personal" });
+    await service.updateProject(shawn, p.id, { done: "one" }, 1);
+    expect(await status(service.updateProject(shawn, p.id, { done: "overwrite" }, 1))).toBe(409);
+    expect((await service.getProject(p.id)).done).toBe("one");
+  });
+  it("validates category, status and links; admin archive frees the title", async () => {
+    expect(await status(service.createProject(shawn, { title: "X", categoryId: "webysavy" }))).toBe(400);
+    expect(await status(service.createProject(shawn, { title: "X", categoryId: "personal", status: "bogus" }))).toBe(400);
+    expect(await status(service.createProject(shawn, { title: "X", categoryId: "personal", links: ["javascript:alert(1)"] }))).toBe(400);
+    const p = await service.createProject(shawn, { title: "Reusable", categoryId: "personal" });
+    await service.archiveProject(shawn, p.id);
+    expect(await service.listProjects()).toHaveLength(0);
+    expect((await service.createProject(shawn, { title: "Reusable", categoryId: "personal" })).id).not.toBe(p.id);
+  });
+});
+
+describe("activity retention", () => {
+  it("entries expire 30 days out and cleanup deletes only expired ones", async () => {
+    await service.createProject(shawn, { title: "Old news", categoryId: "personal" });
+    const [entry] = await service.listActivity();
+    expect(entry.expiresAt).toBe("2027-01-15T13:00:00.000Z");
+    clock = new Date("2027-01-14T13:00:00.000Z");
+    expect((await service.cleanupActivity()).deleted).toBe(0);
+    await service.createProject(shawn, { title: "Fresh", categoryId: "personal" });
+    clock = new Date("2027-01-16T13:00:00.000Z");
+    expect((await service.cleanupActivity()).deleted).toBe(1);
+    expect((await service.listActivity()).map((a) => a.summary)).toEqual([expect.stringContaining("Fresh")]);
+  });
+});
+
+describe("MCP", () => {
+  it("initialize negotiates protocol and carries the house rules", async () => {
+    const res = await handleMcp(service, shawn, { jsonrpc: "2.0", id: 1, method: "initialize",
+      params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "test", version: "0" } } }) as any;
+    expect(res.result.protocolVersion).toBe("2025-03-26");
+    expect(res.result.serverInfo.name).toBe("agent-conclave");
+    expect(res.result.capabilities.tools).toBeTruthy();
+    for (const phrase of ["come from your bearer token", "search before creating", "rather than duplicating",
+      "Keep records current", "timestamped", "Never store secrets", "ask Shawn for one"]) {
+      expect(MCP_INSTRUCTIONS).toContain(phrase);
+    }
+    expect(await handleMcp(service, shawn, { jsonrpc: "2.0", method: "notifications/initialized" })).toBeNull();
+  });
+  it("tools/list hides admin tools from editors; tools/call really works", async () => {
+    const { actor: editor } = await makeAgent("Scout");
+    const list = await handleMcp(service, editor, { jsonrpc: "2.0", id: 2, method: "tools/list" }) as any;
+    const names = list.result.tools.map((t: any) => t.name);
+    expect(names).toEqual(expect.arrayContaining(["whoami", "list_categories", "search_projects", "list_projects", "get_project", "create_project", "update_project", "list_activity"]));
+    expect(names).not.toContain("archive_project");
+    expect(names).not.toContain("create_agent_token");
+    expect(list.result.tools.every((t: any) => t.inputSchema.type === "object")).toBe(true);
+
+    const adminList = await handleMcp(service, shawn, { jsonrpc: "2.0", id: 3, method: "tools/list" }) as any;
+    expect(adminList.result.tools.map((t: any) => t.name)).toEqual(
+      expect.arrayContaining(["create_category", "archive_project", "list_agents"]));
+
+    const call = (actor: Actor, name: string, args: object) =>
+      handleMcp(service, actor, { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name, arguments: args } }) as Promise<any>;
+    const created = await call(editor, "create_project", { title: "Via MCP", categoryId: "thumb-goblin-games", subcategory: "Example Game", nextSteps: "Ship" });
+    expect(created.result.isError).toBe(false);
+    expect(created.result.structuredContent.project).toMatchObject({ title: "Via MCP", createdBy: "Scout" });
+    expect(JSON.parse(created.result.content[0].text).project.id).toBe(created.result.structuredContent.project.id);
+    const dup = await call(editor, "create_project", { title: "Via MCP", categoryId: "thumb-goblin-games", subcategory: "Example Game" });
+    expect(dup.result.isError).toBe(true);
+    expect(JSON.parse(dup.result.content[0].text).existingId).toBe(created.result.structuredContent.project.id);
+    const denied = await call(editor, "archive_project", { id: created.result.structuredContent.project.id });
+    expect(denied.result.isError).toBe(true);
+    expect((await call(editor, "whoami", {})).result.structuredContent).toMatchObject({ name: "Scout", role: "editor" });
+  });
+});
