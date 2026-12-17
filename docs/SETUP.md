@@ -18,8 +18,8 @@ its service account can only ever touch the Conclave.
 1. **Build → Firestore Database → Create database**. Production mode.
    Location: pick one near you (e.g. `asia-northeast1`); it cannot be changed later.
 2. **Rules** tab: replace the contents with this repo's `firestore.rules`
-   (denies all direct client access) and **Publish**. The server uses
-   `firebase-admin`, which bypasses rules; browsers never talk to Firestore.
+   (denies all direct client access) and **Publish**. The server uses a
+   keyless IAM service account, which bypasses rules; browsers never talk to Firestore.
 3. **TTL policy** (30-day activity retention, belt-and-braces with the daily
    cron): Firestore → **TTL** (or Google Cloud console → Firestore → TTL) →
    **Create policy** → collection group `activity`, timestamp field
@@ -41,14 +41,70 @@ its service account can only ever touch the Conclave.
    (no Firebase Hosting). Copy `apiKey`, `authDomain`, `projectId`, `appId`
    into the `NEXT_PUBLIC_FIREBASE_*` variables below.
 
-## 4. Service account (server)
+## 4. Keyless server auth (Vercel OIDC -> Workload Identity Federation)
 
-1. **Project settings → Service accounts → Generate new private key.**
-2. From the downloaded JSON take `project_id`, `client_email`, `private_key`
-   into `FIREBASE_PROJECT_ID`, `FIREBASE_CLIENT_EMAIL`, `FIREBASE_PRIVATE_KEY`.
-   Paste the private key as one value; literal `\n` sequences are handled.
-3. Delete the downloaded JSON when done. Never commit it (`.gitignore`
-   already excludes `*service-account*.json`).
+No service-account key exists anywhere. This is required here (the
+iteratori.io organization policy blocks key creation) and is the reusable
+pattern for any future Vercel -> Google Cloud project: team-mode issuer,
+Google default audience, exact-subject attribute condition, one
+least-privilege service account, `ExternalAccountClient` with a dynamic
+`getVercelOidcToken({ audience })` supplier (see `src/lib/firebase-admin.ts`).
+Values below are for this deployment; substitute team/project for others.
+
+Constants: Google project `agent-conclave` (note its numeric
+`PROJECT_NUMBER` from IAM & Admin -> Settings), Vercel team
+`shawn-shiobaras-projects`, Vercel project `agent-conclave`, subject
+`owner:shawn-shiobaras-projects:project:agent-conclave:environment:production`.
+
+1. **Vercel**: project -> Settings -> Security -> "Secure backend access
+   with OIDC federation" ON, issuer mode **Team**. (Custom-audience tokens
+   always use the team issuer, so Team is required either way.)
+2. **Enable APIs** in `agent-conclave`: `iam.googleapis.com`,
+   `sts.googleapis.com`, `iamcredentials.googleapis.com`
+   (`firestore.googleapis.com` is already on). IAM API use is free of
+   charge; no official page explicitly promises STS/iamcredentials enable
+   without billing, so STOP if the console demands a billing account/Blaze
+   — do not link one to get past it.
+3. **Service account**: IAM & Admin -> Service Accounts -> Create, ID
+   `conclave-server` (=> `conclave-server@agent-conclave.iam.gserviceaccount.com`).
+   Grant exactly one project role: **`roles/datastore.user`** (Cloud
+   Datastore User — Firestore read/write data, intended for service
+   accounts). No Editor, no Firebase Admin, no `firebaseauth.*`:
+   `verifyIdToken()` with its default `checkRevoked=false` verifies against
+   Google's public keys using the project ID and makes no Auth API call.
+   If revocation checks are ever added, revisit this. Do not use the
+   default `firebase-adminsdk-*` account (broader roles). Create no key.
+4. **Pool**: IAM & Admin -> Workload Identity Federation -> Create Pool,
+   name `Vercel`, ID `vercel`.
+5. **Provider**: OpenID Connect, name `Vercel`, ID `vercel`, issuer URL
+   `https://oidc.vercel.com/shawn-shiobaras-projects`, JWK file empty,
+   audience **Default audience** (Google generates
+   `https://iam.googleapis.com/projects/PROJECT_NUMBER/locations/global/workloadIdentityPools/vercel/providers/vercel`;
+   the code derives the same string and requests the Vercel token with it
+   as custom `aud` — do NOT pick Allowed audiences).
+6. **Attributes**: mapping `google.subject` = `assertion.sub`; attribute
+   condition (CEL, exact production subject only):
+   `assertion.sub == 'owner:shawn-shiobaras-projects:project:agent-conclave:environment:production'`
+7. **Impersonation binding**: on service account `conclave-server`, grant
+   **`roles/iam.workloadIdentityUser`** (Workload Identity User — not
+   merely Service Account User) to principal:
+   `principal://iam.googleapis.com/projects/PROJECT_NUMBER/locations/global/workloadIdentityPools/vercel/subject/owner:shawn-shiobaras-projects:project:agent-conclave:environment:production`
+   (Console: pool -> Grant access -> select the service account -> Subject
+   -> the subject string above; or the service account's Permissions tab.)
+
+Equivalent gcloud (set PROJECT_NUMBER first; provider default audience is
+what you get when `--allowed-audiences` is omitted):
+
+```bash
+gcloud services enable iam.googleapis.com sts.googleapis.com iamcredentials.googleapis.com --project=agent-conclave
+gcloud iam service-accounts create conclave-server --project=agent-conclave --display-name="Agent Conclave server (keyless)"
+gcloud projects add-iam-policy-binding agent-conclave --member="serviceAccount:conclave-server@agent-conclave.iam.gserviceaccount.com" --role="roles/datastore.user"
+gcloud iam workload-identity-pools create vercel --project=agent-conclave --location=global --display-name=Vercel
+gcloud iam workload-identity-pools providers create-oidc vercel --project=agent-conclave --location=global --workload-identity-pool=vercel --display-name=Vercel --issuer-uri="https://oidc.vercel.com/shawn-shiobaras-projects" --attribute-mapping="google.subject=assertion.sub" --attribute-condition="assertion.sub == 'owner:shawn-shiobaras-projects:project:agent-conclave:environment:production'"
+gcloud iam service-accounts add-iam-policy-binding conclave-server@agent-conclave.iam.gserviceaccount.com --project=agent-conclave --role="roles/iam.workloadIdentityUser" --member="principal://iam.googleapis.com/projects/$PROJECT_NUMBER/locations/global/workloadIdentityPools/vercel/subject/owner:shawn-shiobaras-projects:project:agent-conclave:environment:production"
+```
+Renaming the Vercel team/project changes issuer/subject and breaks trust.
+Preview/development deployments are intentionally NOT trusted.
 
 ## 5. Vercel
 
@@ -59,9 +115,11 @@ its service account can only ever touch the Conclave.
 
    | Name | Value |
    | --- | --- |
-   | `FIREBASE_PROJECT_ID` | service account project id |
-   | `FIREBASE_CLIENT_EMAIL` | service account email |
-   | `FIREBASE_PRIVATE_KEY` | service account private key |
+   | `FIREBASE_PROJECT_ID` | `agent-conclave` |
+   | `GCP_PROJECT_NUMBER` | numeric project number (non-secret) |
+   | `GCP_WORKLOAD_IDENTITY_POOL_ID` | `vercel` |
+   | `GCP_WORKLOAD_IDENTITY_POOL_PROVIDER_ID` | `vercel` |
+   | `GCP_SERVICE_ACCOUNT_EMAIL` | `conclave-server@agent-conclave.iam.gserviceaccount.com` |
    | `ADMIN_EMAILS` | comma-separated Google emails allowed in the UI |
    | `ADMIN_DISPLAY_NAME` | name shown for the human admin, e.g. `Shawn` |
    | `CRON_SECRET` | long random string (e.g. `openssl rand -hex 32`) |
@@ -94,8 +152,9 @@ its service account can only ever touch the Conclave.
   experiments (agent tokens can be exercised via the service/tests), but
   there is intentionally **no demo login**: the UI still requires real
   Firebase Google sign-in, so a local memory board has no human admin.
-  Memory mode is refused in production. For full local UI work, point
-  `.env.local` at a throwaway Firebase project instead.
+  Memory mode is refused in production. For full local UI work, note the keyless trust
+  only accepts Vercel **production** tokens, so local runs cannot reach
+  the real Firestore by design.
 
 ## Troubleshooting
 
@@ -104,5 +163,12 @@ its service account can only ever touch the Conclave.
   fail-closed behaviour working as designed.
 - **403 after Google sign-in** — that email is not in `ADMIN_EMAILS`.
 - **Auth popup error** — domain missing from Firebase Authorized domains.
-- **Private key errors** — re-paste `FIREBASE_PRIVATE_KEY` whole, including
-  the BEGIN/END lines.
+- **STS / `invalid_grant` / impersonation 403** — check, in order: Vercel
+  OIDC on + Team mode; provider issuer exact; Default (not Allowed)
+  audience; attribute condition subject exact (production, project name);
+  `roles/iam.workloadIdentityUser` on `conclave-server` for the exact
+  principal; `GCP_PROJECT_NUMBER` is digits, not the project ID; APIs in
+  step 4.2 enabled. IAM changes can take a few minutes to propagate.
+- **Cron fails but pages work** — cron is a production function invocation
+  and should carry the OIDC token; verify the first real cron run in Vercel
+  logs rather than assuming.

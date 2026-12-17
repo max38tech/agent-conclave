@@ -31,7 +31,13 @@ client-side database access.
 
 ## Data path
 
-- Firestore is reached only from Next.js server routes via `firebase-admin`.
+- Firestore is reached only from Next.js server routes, keylessly: Vercel
+  OIDC (team issuer, Google default audience, exact production-subject
+  attribute condition) -> Workload Identity Federation -> short-lived
+  token for `conclave-server`, whose only role is `roles/datastore.user`.
+  No service-account key exists; preview/development are not trusted.
+  Revocation = disable the provider or remove the workloadIdentityUser
+  binding. `firebase-admin` only verifies human ID tokens (public keys).
   `firestore.rules` denies every direct client read/write.
 - Unconfigured production **fails closed (503)**. The in-memory store needs
   explicit `CONCLAVE_STORE=memory` and is refused in production. There is no
@@ -48,8 +54,8 @@ client-side database access.
 
 ## Secrets inventory (names only)
 
-`FIREBASE_PRIVATE_KEY`, `FIREBASE_CLIENT_EMAIL`, `CRON_SECRET` live in
-Vercel env; agent tokens live with each agent; `.env.example` carries names
+Only `CRON_SECRET` is a server secret in Vercel env (the `GCP_*` keyless
+identifiers are non-secret); agent tokens live with each agent; `.env.example` carries names
 only and `.gitignore` excludes env files and service-account JSON. The
 `NEXT_PUBLIC_FIREBASE_*` values are public identifiers, not credentials —
 access control is the allowlist + rules, not obscurity.

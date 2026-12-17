@@ -1,14 +1,15 @@
 import { createHash } from "node:crypto";
-import { getFirestore, Timestamp, type Firestore } from "firebase-admin/firestore";
-import { getAdminApp } from "./firebase-admin";
+import { Timestamp, type Firestore } from "@google-cloud/firestore";
+import { getFirestoreDb } from "./firebase-admin";
 import type { ActivityEntry, AgentRecord, Category, Project } from "./types";
 import type { InsertProjectResult, ReplaceProjectResult, Store } from "./store";
 
 const keyDocId = (uniqueKey: string) => createHash("sha256").update(uniqueKey).digest("hex");
 
 /**
- * Production store. Firestore is reached only from the server via
- * firebase-admin; firestore.rules denies every direct client request.
+ * Production store. Firestore is reached only from the server, keylessly
+ * (Vercel OIDC -> Workload Identity Federation, see firebase-admin.ts);
+ * firestore.rules denies every direct client request.
  * The board is intentionally small (one person's agents), so list/search
  * read the collection and filter in the service layer — simple, correct,
  * and well inside free-tier quotas. Revisit with indexed queries if the
@@ -17,7 +18,7 @@ const keyDocId = (uniqueKey: string) => createHash("sha256").update(uniqueKey).d
 export class FirestoreStore implements Store {
   private db: Firestore;
   constructor(db?: Firestore) {
-    this.db = db ?? getFirestore(getAdminApp());
+    this.db = db ?? getFirestoreDb();
   }
   private col(name: string) {
     return this.db.collection(name);
