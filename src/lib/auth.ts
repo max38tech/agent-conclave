@@ -17,6 +17,41 @@ export function adminEmails(env: Record<string, string | undefined> = process.en
 }
 
 /**
+ * Server-side diagnostics for human sign-in failures. Firebase's error code
+ * and message are the useful part (for example, an audience error names the
+ * expected and actual project IDs, which are not secret). Never log the
+ * submitted token or an email address, even if an upstream error echoes one.
+ */
+function logHumanVerificationFailure(error: unknown, token: string): void {
+  const record = typeof error === "object" && error !== null
+    ? error as { code?: unknown; message?: unknown }
+    : {};
+  const redact = (value: string) => value
+    .split(token).join("[redacted-token]")
+    .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, "[redacted-email]")
+    .replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g, "[redacted-token]");
+  const code = typeof record.code === "string" && record.code.trim()
+    ? redact(record.code.trim())
+    : "unknown";
+  const message = typeof record.message === "string" && record.message.trim()
+    ? redact(record.message.trim())
+    : "Unknown verification error";
+  console.error(`[auth] Human sign-in token verification failed (code: ${code}): ${message}`);
+}
+
+function logFirebaseProjectMismatch(env: Record<string, string | undefined>): void {
+  const serverProjectId = env.FIREBASE_PROJECT_ID?.trim();
+  const clientProjectId = env.NEXT_PUBLIC_FIREBASE_PROJECT_ID?.trim();
+  if (serverProjectId && clientProjectId && serverProjectId !== clientProjectId) {
+    console.error(
+      "[auth] Firebase project ID mismatch: " +
+      `FIREBASE_PROJECT_ID=${serverProjectId} ` +
+      `NEXT_PUBLIC_FIREBASE_PROJECT_ID=${clientProjectId}`,
+    );
+  }
+}
+
+/**
  * Resolve a bearer token to an Actor. Identity, name and role always come
  * from the stored token record (agents) or the verified Firebase ID token
  * plus the ADMIN_EMAILS allowlist (human) — never from request arguments.
@@ -38,10 +73,12 @@ export async function resolveActor(
   }
   const allowlist = adminEmails(env);
   if (allowlist.length === 0) throw notConfigured("ADMIN_EMAILS is not set. See docs/SETUP.md.");
+  logFirebaseProjectMismatch(env);
   let human: HumanIdentity;
   try {
     human = await verifyHuman(token);
-  } catch {
+  } catch (error) {
+    logHumanVerificationFailure(error, token);
     throw unauthorized("Invalid or expired sign-in token");
   }
   if (!human.email || !allowlist.includes(human.email.toLowerCase())) {

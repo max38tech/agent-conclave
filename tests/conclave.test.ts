@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveActor } from "@/lib/auth";
 import { HttpError } from "@/lib/errors";
 import { getStore } from "@/lib/get-store";
@@ -50,6 +50,56 @@ describe("auth", () => {
     expect(await status(resolveActor("jwt", store, async () => ({ email: "other@example.com" }), env))).toBe(403);
     const actor = await resolveActor("jwt", store, async () => ({ email: "Owner@example.com" }), env);
     expect(actor).toMatchObject({ name: "Shawn", role: "admin", kind: "human" });
+  });
+  it("logs human verification code/message without token or email; client error stays generic", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const token = "eyJheader.payload.signature";
+    const failure = Object.assign(
+      new Error(
+        `Firebase ID token has incorrect "aud" (audience) claim. Expected "server-project" but got "client-project". ` +
+        `Token ${token} for owner@example.com`,
+      ),
+      { code: "auth/argument-error" },
+    );
+    try {
+      await expect(resolveActor(
+        token,
+        store,
+        async () => { throw failure; },
+        { ADMIN_EMAILS: "owner@example.com" },
+      )).rejects.toMatchObject({ status: 401, message: "Invalid or expired sign-in token" });
+
+      expect(log).toHaveBeenCalledTimes(1);
+      const logged = String(log.mock.calls[0][0]);
+      expect(logged).toContain("[auth] Human sign-in token verification failed (code: auth/argument-error):");
+      expect(logged).toContain('Expected "server-project" but got "client-project"');
+      expect(logged).not.toContain(token);
+      expect(logged).not.toContain("owner@example.com");
+    } finally {
+      log.mockRestore();
+    }
+  });
+  it("logs a Firebase project ID mismatch without changing sign-in behavior", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      const actor = await resolveActor(
+        "jwt",
+        store,
+        async () => ({ email: "owner@example.com" }),
+        {
+          ADMIN_EMAILS: "owner@example.com",
+          FIREBASE_PROJECT_ID: "server-project",
+          NEXT_PUBLIC_FIREBASE_PROJECT_ID: "client-project",
+        },
+      );
+      expect(actor).toMatchObject({ role: "admin", kind: "human" });
+      expect(log).toHaveBeenCalledWith(
+        "[auth] Firebase project ID mismatch: " +
+        "FIREBASE_PROJECT_ID=server-project NEXT_PUBLIC_FIREBASE_PROJECT_ID=client-project",
+      );
+    } finally {
+      log.mockRestore();
+    }
   });
   it("stores only the token hash, never plaintext (record, listing or activity)", async () => {
     const { token, agent } = await makeAgent("Ares", "admin");
