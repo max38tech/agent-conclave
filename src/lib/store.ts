@@ -7,7 +7,7 @@ export type ReplaceProjectResult =
   | { ok: false; reason: "duplicate"; existingId: string };
 
 /**
- * Persistence boundary. Production uses FirestoreStore (firebase-admin,
+ * Persistence boundary. Production uses FirestoreStore (@google-cloud/firestore,
  * server-side only); MemoryStore exists for tests and explicit local dev.
  * Project insert/replace must be atomic with respect to the unique key
  * (non-archived records) and, for replace, the expected version.

@@ -1,6 +1,5 @@
 import { Firestore } from "@google-cloud/firestore";
 import { getVercelOidcToken } from "@vercel/oidc";
-import { getApps, initializeApp, type App, type Credential } from "firebase-admin/app";
 import { ExternalAccountClient, type AuthClient } from "google-auth-library";
 import { notConfigured } from "./errors";
 
@@ -20,9 +19,11 @@ import { notConfigured } from "./errors";
  * or Application Default Credentials and throws `invalid-credential` for a
  * custom Credential. `@google-cloud/firestore` is the same client
  * firebase-admin wraps, and it accepts a google-auth-library `authClient`.
- * firebase-admin is still used for Auth ID-token verification.
+ * firebase-admin is not a dependency at all: human ID tokens are verified
+ * with `jose` against Google's public keys (see auth.ts). The filename is
+ * kept for history; this module is only the keyless Google/Firestore client.
  *
- * Token freshness: the AuthClient/Firestore/App objects are cached per warm
+ * Token freshness: the AuthClient/Firestore objects are cached per warm
  * function instance, but no token string is. google-auth-library caches the
  * short-lived Google access token internally and, when it expires, calls
  * the subject-token supplier again — which calls getVercelOidcToken() at
@@ -110,22 +111,7 @@ export function createGoogleAuthClient(config: KeylessConfig, supplier?: Subject
   return client;
 }
 
-/** Adapt a google-auth-library client to firebase-admin's Credential
- *  interface ({ access_token, expires_in }). */
-export function firebaseCredential(client: AuthClient): Credential {
-  return {
-    async getAccessToken() {
-      const { token } = await client.getAccessToken();
-      if (!token) throw new Error("Keyless Google auth returned no access token");
-      const expiry = client.credentials.expiry_date;
-      const expires_in = expiry ? Math.max(0, Math.floor((expiry - Date.now()) / 1000)) : 3600;
-      return { access_token: token, expires_in };
-    },
-  };
-}
-
 let cachedClient: AuthClient | null = null;
-let cachedApp: App | null = null;
 let cachedDb: Firestore | null = null;
 
 function requireConfig(): KeylessConfig {
@@ -137,21 +123,6 @@ function requireConfig(): KeylessConfig {
 export function getGoogleAuthClient(): AuthClient {
   cachedClient ??= createGoogleAuthClient(requireConfig());
   return cachedClient;
-}
-
-export function getAdminApp(): App {
-  if (cachedApp) return cachedApp;
-  const existing = getApps()[0];
-  if (existing) {
-    cachedApp = existing;
-    return existing;
-  }
-  const config = requireConfig();
-  cachedApp = initializeApp({
-    projectId: config.projectId,
-    credential: firebaseCredential(getGoogleAuthClient()),
-  });
-  return cachedApp;
 }
 
 export function getFirestoreDb(): Firestore {

@@ -1,3 +1,10 @@
+import {
+  createRemoteJWKSet,
+  decodeProtectedHeader,
+  jwtVerify,
+  type JWTVerifyGetKey,
+  type KeyInput,
+} from "jose";
 import { forbidden, notConfigured, unauthorized } from "./errors";
 import type { Store } from "./store";
 import { hashToken, isAgentToken } from "./tokens";
@@ -92,11 +99,80 @@ export async function resolveActor(
   };
 }
 
-/** Production human verifier (Firebase Admin). Imported lazily by callers
- *  in tests so unit tests never need Firebase. */
+/**
+ * Production human verifier: Firebase ID tokens verified directly with
+ * `jose`, per Firebase's official third-party JWT verification docs
+ * (https://firebase.google.com/docs/auth/admin/verify-id-tokens).
+ *
+ * firebase-admin is deliberately not used: on Vercel its Auth entry point
+ * failed to load at all (ERR_REQUIRE_ESM through jwks-rsa, 2026-12-17), and
+ * verification needs only Google's public keys plus the project ID. The
+ * JWKS below is Google's JWK-set form of the securetoken keys those docs
+ * name; createRemoteJWKSet caches them per warm instance and refetches on
+ * rotation / unknown kid.
+ *
+ * No revocation check is performed — the same as the previous
+ * verifyIdToken() default (checkRevoked=false). Firebase ID tokens live
+ * about an hour, and the ADMIN_EMAILS allowlist is re-checked per request.
+ */
+export const FIREBASE_JWKS_URL =
+  "https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com";
+
+/** Small allowance for clock skew between Google and this server. */
+const CLOCK_TOLERANCE_SECONDS = 5;
+
+let cachedJwks: ReturnType<typeof createRemoteJWKSet> | null = null;
+function firebaseJwks() {
+  cachedJwks ??= createRemoteJWKSet(new URL(FIREBASE_JWKS_URL));
+  return cachedJwks;
+}
+
+function invalidIdToken(message: string): Error {
+  return Object.assign(new Error(message), { code: "auth/invalid-id-token" });
+}
+
+/** Verify against an injected key/resolver — exported so tests can use a
+ *  locally generated RSA keypair with no network. */
+export async function verifyFirebaseIdTokenWithKey(
+  idToken: string,
+  projectId: string,
+  key: KeyInput | JWTVerifyGetKey,
+): Promise<HumanIdentity> {
+  const header = decodeProtectedHeader(idToken);
+  if (header.alg !== "RS256") throw invalidIdToken('Firebase ID token "alg" must be RS256');
+  if (typeof header.kid !== "string" || !header.kid.trim()) {
+    throw invalidIdToken('Firebase ID token is missing a "kid"');
+  }
+  const { payload } = await jwtVerify(idToken, key, {
+    algorithms: ["RS256"],
+    audience: projectId,
+    issuer: `https://securetoken.google.com/${projectId}`,
+    requiredClaims: ["exp", "iat", "aud", "iss", "sub", "auth_time"],
+    clockTolerance: CLOCK_TOLERANCE_SECONDS,
+  });
+  // jose has checked the signature, alg, aud, iss and exp/iat timing.
+  // Re-state the remaining Firebase constraints explicitly.
+  const now = Math.floor(Date.now() / 1000);
+  if (typeof payload.sub !== "string" || !payload.sub.trim()) {
+    throw invalidIdToken('Firebase ID token "sub" must be a non-empty string');
+  }
+  for (const claim of ["iat", "auth_time"] as const) {
+    const value = payload[claim];
+    if (typeof value !== "number" || !Number.isFinite(value) || value > now + CLOCK_TOLERANCE_SECONDS) {
+      throw invalidIdToken(`Firebase ID token "${claim}" must be in the past`);
+    }
+  }
+  if (typeof payload.exp !== "number" || !Number.isFinite(payload.exp) || payload.exp <= now - CLOCK_TOLERANCE_SECONDS) {
+    throw invalidIdToken('Firebase ID token "exp" must be in the future');
+  }
+  return {
+    email: typeof payload.email === "string" ? payload.email : undefined,
+    name: typeof payload.name === "string" ? payload.name : undefined,
+  };
+}
+
 export async function verifyFirebaseIdToken(idToken: string): Promise<HumanIdentity> {
-  const { getAuth } = await import("firebase-admin/auth");
-  const { getAdminApp } = await import("./firebase-admin");
-  const decoded = await getAuth(getAdminApp()).verifyIdToken(idToken);
-  return { email: decoded.email, name: decoded.name as string | undefined };
+  const projectId = process.env.FIREBASE_PROJECT_ID?.trim();
+  if (!projectId) throw notConfigured("FIREBASE_PROJECT_ID is not set. See docs/SETUP.md.");
+  return verifyFirebaseIdTokenWithKey(idToken, projectId, firebaseJwks());
 }

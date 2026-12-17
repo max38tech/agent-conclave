@@ -30,7 +30,8 @@ categories later; subcategories are a free dynamic field.
 Next.js (App Router) + TypeScript on Vercel · Firestore accessed
 **server-side only**, keylessly (Vercel OIDC -> Google Workload Identity
 Federation; no service-account key, rules deny all direct client access)
-· Firebase Google Auth for the human · hand-rolled stateless JSON-RPC MCP
+· Firebase Google Auth for the human (ID tokens verified with `jose`
+against Google's public keys; no firebase-admin) · hand-rolled stateless JSON-RPC MCP
 endpoint · plain CSS · Vitest.
 
 The data layer is a `Store` interface with `FirestoreStore` (production)

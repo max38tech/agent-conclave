@@ -6,7 +6,9 @@ client-side database access.
 ## Identities
 
 - **Human admin** — Firebase Google Auth in the browser; the ID token is
-  verified server-side with `firebase-admin` and the email must be in the
+  verified server-side with `jose` against Google's securetoken public
+  keys (RS256, exact issuer/audience, expiry/iat/auth_time/sub checks;
+  no revocation check, tokens ~1h) and the email must be in the
   `ADMIN_EMAILS` allowlist (config, not code). Display name from
   `ADMIN_DISPLAY_NAME` or the Google profile.
 - **Agents** — bearer tokens `ac_` + 32 random bytes (256 bits, base64url),
@@ -37,7 +39,7 @@ client-side database access.
   token for `conclave-server`, whose only role is `roles/datastore.user`.
   No service-account key exists; preview/development are not trusted.
   Revocation = disable the provider or remove the workloadIdentityUser
-  binding. `firebase-admin` only verifies human ID tokens (public keys).
+  binding. `firebase-admin` is not used at all.
   `firestore.rules` denies every direct client read/write.
 - Unconfigured production **fails closed (503)**. The in-memory store needs
   explicit `CONCLAVE_STORE=memory` and is refused in production. There is no

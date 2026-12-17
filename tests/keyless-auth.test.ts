@@ -2,7 +2,6 @@ import { describe, expect, it, vi } from "vitest";
 import {
   createGoogleAuthClient,
   externalAccountOptions,
-  firebaseCredential,
   firebaseEnvPresent,
   keylessConfig,
 } from "../src/lib/firebase-admin";
@@ -68,18 +67,5 @@ describe("external account client", () => {
     expect(supplier).toHaveBeenCalledTimes(2);
     // google-auth-library accepts the config without any network call.
     expect(createGoogleAuthClient(config, supplier)).toBeTruthy();
-  });
-
-  it("adapts an AuthClient to firebase-admin's Credential shape", async () => {
-    const fake = {
-      getAccessToken: async () => ({ token: "short-lived" }),
-      credentials: { expiry_date: Date.now() + 1800_000 },
-    };
-    const out = await firebaseCredential(fake as never).getAccessToken();
-    expect(out.access_token).toBe("short-lived");
-    expect(out.expires_in).toBeGreaterThan(1700);
-    expect(out.expires_in).toBeLessThanOrEqual(1800);
-    const empty = { getAccessToken: async () => ({ token: null }), credentials: {} };
-    await expect(firebaseCredential(empty as never).getAccessToken()).rejects.toThrow(/no access token/);
   });
 });

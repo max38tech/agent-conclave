@@ -1,6 +1,6 @@
 rules_version = '2';
 // Agent Conclave is server-only. All access goes through authenticated
-// Next.js API routes using firebase-admin, which bypasses these rules.
+// Next.js API routes using a keyless IAM service account, which bypasses these rules.
 // Direct browser/client Firestore access is always denied.
 service cloud.firestore {
   match /databases/{database}/documents {

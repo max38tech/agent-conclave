@@ -70,9 +70,9 @@ Constants: Google project `agent-conclave` (note its numeric
    Grant exactly one project role: **`roles/datastore.user`** (Cloud
    Datastore User — Firestore read/write data, intended for service
    accounts). No Editor, no Firebase Admin, no `firebaseauth.*`:
-   `verifyIdToken()` with its default `checkRevoked=false` verifies against
-   Google's public keys using the project ID and makes no Auth API call.
-   If revocation checks are ever added, revisit this. Do not use the
+   human ID tokens are verified with `jose` against Google's public
+   securetoken keys using the project ID (no revocation check, ~1h tokens),
+   making no Auth API call. If revocation checks are ever added, revisit this. Do not use the
    default `firebase-adminsdk-*` account (broader roles). Create no key.
 4. **Pool**: IAM & Admin -> Workload Identity Federation -> Create Pool,
    name `Vercel`, ID `vercel`.
