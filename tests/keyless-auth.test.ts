@@ -17,10 +17,17 @@ const good = {
 };
 
 describe("keyless config", () => {
-  it("builds Google's default provider audience", () => {
-    expect(keylessConfig(good)?.audience).toBe(
+  it("builds the two distinct audience formats", () => {
+    const c = keylessConfig(good)!;
+    // STS exchange parameter: schemeless full resource name.
+    expect(c.stsAudience).toBe(
+      "//iam.googleapis.com/projects/123456789012/locations/global/workloadIdentityPools/vercel/providers/vercel",
+    );
+    // OIDC token aud claim: Google default audience with https://.
+    expect(c.tokenAudience).toBe(
       "https://iam.googleapis.com/projects/123456789012/locations/global/workloadIdentityPools/vercel/providers/vercel",
     );
+    expect(c.stsAudience).not.toBe(c.tokenAudience);
     expect(firebaseEnvPresent(good)).toBe(true);
   });
 
@@ -48,12 +55,13 @@ describe("keyless config", () => {
 });
 
 describe("external account client", () => {
-  it("matches Vercel's official GCP recipe and keeps the supplier dynamic", async () => {
+  it("uses STS audience in options, token audience in supplier, dynamic per exchange", async () => {
     const config = keylessConfig(good)!;
     const supplier = vi.fn(async () => "subject-token");
     const opts = externalAccountOptions(config, supplier);
     expect(opts.type).toBe("external_account");
-    expect(opts.audience).toBe(config.audience);
+    expect(opts.audience).toBe(config.stsAudience);
+    expect(opts.audience.startsWith("//iam.googleapis.com/")).toBe(true);
     expect(opts.subject_token_type).toBe("urn:ietf:params:oauth:token-type:jwt");
     expect(opts.token_url).toBe("https://sts.googleapis.com/v1/token");
     expect(opts.service_account_impersonation_url).toBe(
@@ -65,6 +73,8 @@ describe("external account client", () => {
     await opts.subject_token_supplier.getSubjectToken();
     await opts.subject_token_supplier.getSubjectToken();
     expect(supplier).toHaveBeenCalledTimes(2);
+    expect(supplier).toHaveBeenCalledWith(config.tokenAudience);
+    expect(supplier).not.toHaveBeenCalledWith(config.stsAudience);
     // google-auth-library accepts the config without any network call.
     expect(createGoogleAuthClient(config, supplier)).toBeTruthy();
   });

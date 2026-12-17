@@ -45,10 +45,15 @@ export interface KeylessConfig {
   poolId: string;
   providerId: string;
   serviceAccountEmail: string;
-  /** Google's recommended default provider audience. The Vercel OIDC token
-   *  is requested with this as its custom `aud`, so a token minted for this
-   *  provider cannot be replayed at another one. */
-  audience: string;
+  /** STS token-exchange `audience` parameter: full resource name WITHOUT
+   *  scheme (`//iam.googleapis.com/projects/.../providers/...`). Google STS
+   *  rejects the https:// form with invalid_request. */
+  stsAudience: string;
+  /** Vercel OIDC subject token's `aud` claim: Google's default provider
+   *  audience WITH https://. With allowedAudiences empty Google accepts the
+   *  canonical provider name with or without HTTPS; Vercel's custom-audience
+   *  docs use the https:// form. These two strings are NOT interchangeable. */
+  tokenAudience: string;
 }
 
 const clean = (v: string | undefined) => v?.trim() || undefined;
@@ -68,15 +73,17 @@ export function keylessConfig(
   if (!/^\d+$/.test(projectNumber)) return null;
   if (!/^[a-z0-9][a-z0-9-]{2,31}$/.test(poolId) || !/^[a-z0-9][a-z0-9-]{2,31}$/.test(providerId)) return null;
   if (!/^[^@\s]+@[^@\s]+\.iam\.gserviceaccount\.com$/.test(serviceAccountEmail)) return null;
+  const providerResource =
+    `//iam.googleapis.com/projects/${projectNumber}/locations/global` +
+    `/workloadIdentityPools/${poolId}/providers/${providerId}`;
   return {
     projectId,
     projectNumber,
     poolId,
     providerId,
     serviceAccountEmail,
-    audience:
-      `https://iam.googleapis.com/projects/${projectNumber}/locations/global` +
-      `/workloadIdentityPools/${poolId}/providers/${providerId}`,
+    stsAudience: providerResource,
+    tokenAudience: `https:${providerResource}`,
   };
 }
 
@@ -84,14 +91,16 @@ export function firebaseEnvPresent(env: Record<string, string | undefined> = pro
   return keylessConfig(env) !== null;
 }
 
-export type SubjectTokenSupplier = () => Promise<string>;
+export type SubjectTokenSupplier = (tokenAudience: string) => Promise<string>;
 
-/** ExternalAccountClient options, exactly per Vercel's official GCP guide
- *  (custom/default-audience example). Exported for tests. */
+/** ExternalAccountClient options. NOTE: Vercel's custom-audience GCP example
+ *  (as of 2026-12) reuses the https:// audience for both fields, which live
+ *  Google STS rejects; its standard example and Google's STS reference use
+ *  the schemeless // resource name for the exchange. Exported for tests. */
 export function externalAccountOptions(config: KeylessConfig, supplier?: SubjectTokenSupplier) {
   return {
     type: "external_account" as const,
-    audience: config.audience,
+    audience: config.stsAudience,
     subject_token_type: "urn:ietf:params:oauth:token-type:jwt",
     token_url: "https://sts.googleapis.com/v1/token",
     service_account_impersonation_url:
@@ -100,7 +109,8 @@ export function externalAccountOptions(config: KeylessConfig, supplier?: Subject
     subject_token_supplier: {
       // Called by google-auth-library on every token (re)exchange, so the
       // Vercel token always comes from the request being handled.
-      getSubjectToken: supplier ?? (() => getVercelOidcToken({ audience: config.audience })),
+      getSubjectToken: () =>
+        (supplier ?? ((audience: string) => getVercelOidcToken({ audience })))(config.tokenAudience),
     },
   };
 }

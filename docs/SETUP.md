@@ -49,6 +49,17 @@ pattern for any future Vercel -> Google Cloud project: team-mode issuer,
 Google default audience, exact-subject attribute condition, one
 least-privilege service account, `ExternalAccountClient` with a dynamic
 `getVercelOidcToken({ audience })` supplier (see `src/lib/firebase-admin.ts`).
+
+**Two audiences, not one (live-verified failure 2026-12-17):** the STS
+token-exchange `audience` in `ExternalAccountClient` must be the schemeless
+full resource name `//iam.googleapis.com/projects/NUMBER/locations/global/workloadIdentityPools/POOL/providers/PROVIDER`
+(Google STS rejects `https://...` there with `invalid_request: Invalid value
+for "audience"`), while the Vercel OIDC token's `aud` claim uses Google's
+default provider audience **with** `https://` (empty `allowedAudiences`
+accepts the canonical name with or without HTTPS). Vercel's custom-audience
+GCP example reuses the https form for both — do not copy that; its standard
+example and Google's STS reference use `//`. Code names them `stsAudience`
+and `tokenAudience`; tests pin both exact strings.
 Values below are for this deployment; substitute team/project for others.
 
 Constants: Google project `agent-conclave` (note its numeric
@@ -80,8 +91,9 @@ Constants: Google project `agent-conclave` (note its numeric
    `https://oidc.vercel.com/shawn-shiobaras-projects`, JWK file empty,
    audience **Default audience** (Google generates
    `https://iam.googleapis.com/projects/PROJECT_NUMBER/locations/global/workloadIdentityPools/vercel/providers/vercel`;
-   the code derives the same string and requests the Vercel token with it
-   as custom `aud` — do NOT pick Allowed audiences).
+   the code derives that as `tokenAudience` for the Vercel token's custom
+   `aud`, and the schemeless `//...` form as `stsAudience` for the exchange
+   — do NOT pick Allowed audiences).
 6. **Attributes**: mapping `google.subject` = `assertion.sub`; attribute
    condition (CEL, exact production subject only):
    `assertion.sub == 'owner:shawn-shiobaras-projects:project:agent-conclave:environment:production'`
@@ -163,6 +175,8 @@ Preview/development deployments are intentionally NOT trusted.
   fail-closed behaviour working as designed.
 - **403 after Google sign-in** — that email is not in `ADMIN_EMAILS`.
 - **Auth popup error** — domain missing from Firebase Authorized domains.
+- **STS `invalid_request: Invalid value for "audience"`** — the exchange
+  audience has `https:`; it must be `//iam.googleapis.com/...` (see §4).
 - **STS / `invalid_grant` / impersonation 403** — check, in order: Vercel
   OIDC on + Team mode; provider issuer exact; Default (not Allowed)
   audience; attribute condition subject exact (production, project name);
