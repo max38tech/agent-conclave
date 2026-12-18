@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
 import { Timestamp, type Firestore } from "@google-cloud/firestore";
 import { getFirestoreDb } from "./firebase-admin";
-import type { ActivityEntry, AgentRecord, Category, Project } from "./types";
-import type { InsertProjectResult, ReplaceProjectResult, Store } from "./store";
+import type { ActivityEntry, AgentRecord, Category, Project, ResearchEntry } from "./types";
+import type { InsertProjectResult, InsertResearchResult, ReplaceProjectResult, ReplaceResearchResult, Store } from "./store";
 
 const keyDocId = (uniqueKey: string) => createHash("sha256").update(uniqueKey).digest("hex");
 
@@ -91,6 +91,58 @@ export class FirestoreStore implements Store {
         tx.set(newKeyRef, { projectId: p.id, uniqueKey: p.uniqueKey });
       }
       tx.set(projectRef, p);
+      return { ok: true as const };
+    });
+  }
+
+  async listResearch(): Promise<ResearchEntry[]> {
+    const snap = await this.col("research").get();
+    return snap.docs.map((d) => d.data() as ResearchEntry);
+  }
+  async getResearch(id: string): Promise<ResearchEntry | null> {
+    const d = await this.col("research").doc(id).get();
+    return d.exists ? (d.data() as ResearchEntry) : null;
+  }
+  async insertResearch(e: ResearchEntry): Promise<InsertResearchResult> {
+    const entryRef = this.col("research").doc(e.id);
+    const keyRef = this.col("researchUniqueKeys").doc(keyDocId(e.uniqueKey));
+    return this.db.runTransaction(async (tx) => {
+      if (!e.archived) {
+        const key = await tx.get(keyRef);
+        if (key.exists) return { ok: false as const, existingId: String(key.data()!.entryId) };
+        tx.set(keyRef, { entryId: e.id, uniqueKey: e.uniqueKey });
+      }
+      tx.set(entryRef, e);
+      return { ok: true as const };
+    });
+  }
+  async replaceResearch(e: ResearchEntry, expectedVersion: number): Promise<ReplaceResearchResult> {
+    const entryRef = this.col("research").doc(e.id);
+    return this.db.runTransaction(async (tx) => {
+      const snap = await tx.get(entryRef);
+      if (!snap.exists) return { ok: false as const, reason: "notfound" as const };
+      const current = snap.data() as ResearchEntry;
+      if (current.version !== expectedVersion) return { ok: false as const, reason: "version" as const };
+
+      const oldKeyRef = this.col("researchUniqueKeys").doc(keyDocId(current.uniqueKey));
+      const newKeyRef = this.col("researchUniqueKeys").doc(keyDocId(e.uniqueKey));
+      const keyChanged = current.uniqueKey !== e.uniqueKey;
+      // All reads before any writes (Firestore transaction rule).
+      const oldKey = !current.archived ? await tx.get(oldKeyRef) : null;
+      const newKey =
+        !e.archived && (keyChanged || current.archived)
+          ? await tx.get(newKeyRef)
+          : null;
+      if (newKey?.exists && newKey.data()!.entryId !== e.id) {
+        return { ok: false as const, reason: "duplicate" as const, existingId: String(newKey.data()!.entryId) };
+      }
+      if (oldKey?.exists && oldKey.data()!.entryId === e.id && (keyChanged || e.archived)) {
+        tx.delete(oldKeyRef);
+      }
+      if (!e.archived && (keyChanged || current.archived)) {
+        tx.set(newKeyRef, { entryId: e.id, uniqueKey: e.uniqueKey });
+      }
+      tx.set(entryRef, e);
       return { ok: true as const };
     });
   }

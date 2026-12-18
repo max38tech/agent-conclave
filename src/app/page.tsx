@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { User } from "firebase/auth";
-import { PROJECT_STATUSES, type ActivityEntry, type AgentPublic, type Category, type Project } from "@/lib/types";
+import { PROJECT_STATUSES, type ActivityEntry, type AgentPublic, type Category, type Project, type ResearchEntry } from "@/lib/types";
 
 const publicConfig = {
   apiKey: process.env.NEXT_PUBLIC_FIREBASE_API_KEY,
@@ -19,9 +19,13 @@ export default function Home() {
   const [ready, setReady] = useState(false);
   const [backendOk, setBackendOk] = useState<boolean | null>(null);
   const [error, setError] = useState("");
-  const [tab, setTab] = useState<"board" | "activity" | "admin">("board");
+  const [tab, setTab] = useState<"board" | "research" | "activity" | "admin">("board");
   const [categories, setCategories] = useState<Category[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
+  const [research, setResearch] = useState<ResearchEntry[]>([]);
+  const [rq, setRq] = useState(""); const [rcatFilter, setRcatFilter] = useState("");
+  const [researchDetail, setResearchDetail] = useState<ResearchEntry | null>(null);
+  const [renaming, setRenaming] = useState<AgentPublic | null>(null); const [renameName, setRenameName] = useState("");
   const [activity, setActivity] = useState<ActivityEntry[]>([]);
   const [agents, setAgents] = useState<AgentPublic[]>([]);
   const [q, setQ] = useState(""); const [catFilter, setCatFilter] = useState(""); const [statusFilter, setStatusFilter] = useState("");
@@ -66,10 +70,11 @@ export default function Home() {
     if (!user) return;
     try {
       setError("");
-      const [c, p, a, g] = await Promise.all([
+      const [c, p, a, g, rs] = await Promise.all([
         api("/api/categories"), api("/api/projects?includeArchived=true"), api("/api/activity?limit=300"), api("/api/agents"),
+        api("/api/research?includeArchived=true"),
       ]);
-      setCategories(c.categories); setProjects(p.projects); setActivity(a.activity); setAgents(g.agents);
+      setCategories(c.categories); setProjects(p.projects); setActivity(a.activity); setAgents(g.agents); setResearch(rs.research);
     } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
   }, [api, user]);
   useEffect(() => { void reload(); }, [reload]);
@@ -79,6 +84,11 @@ export default function Home() {
     (!catFilter || p.categoryId === catFilter) &&
     (!q || [p.title, p.subcategory, p.summary, p.plan, p.done, p.nextSteps, p.blockers].join(" ").toLowerCase().includes(q.toLowerCase())),
   ), [projects, q, catFilter, statusFilter]);
+  const visibleResearch = useMemo(() => research.filter((e) =>
+    !e.archived &&
+    (!rcatFilter || e.categoryId === rcatFilter) &&
+    (!rq || [e.title, e.summary, e.keyFindings, e.tags.join(" ")].join(" ").toLowerCase().includes(rq.toLowerCase())),
+  ), [research, rq, rcatFilter]);
   const catNameOf = (id: string) => categories.find((c) => c.id === id)?.name ?? id;
   const act = async (fn: () => Promise<unknown>) => {
     try { setError(""); await fn(); await reload(); } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
@@ -125,8 +135,8 @@ export default function Home() {
       </header>
       {error && <p className="error">{error}</p>}
       <nav className="tabs">
-        {(["board", "activity", "admin"] as const).map((t) =>
-          <button key={t} className={tab === t ? "on" : ""} onClick={() => setTab(t)}>{t === "board" ? "Project board" : t === "activity" ? "Activity log" : "Admin"}</button>)}
+        {(["board", "research", "activity", "admin"] as const).map((t) =>
+          <button key={t} className={tab === t ? "on" : ""} onClick={() => setTab(t)}>{t === "board" ? "Project board" : t === "research" ? "Research library" : t === "activity" ? "Activity log" : "Admin"}</button>)}
       </nav>
 
       {tab === "board" && <>
@@ -154,6 +164,28 @@ export default function Home() {
             </div></section>
         ))}
         {visible.length === 0 && <div className="panel"><p className="sub">Nothing here yet. Agents search this board before creating records, so the first real project will appear here with its plan, what is done, and what is next.</p></div>}
+      </>}
+
+      {tab === "research" && <>
+        <div className="filters">
+          <input placeholder="Search research…" value={rq} onChange={(e) => setRq(e.target.value)} />
+          <select value={rcatFilter} onChange={(e) => setRcatFilter(e.target.value)}>
+            <option value="">All categories</option>{categories.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+          </select>
+        </div>
+        <p className="sub">Shared findings from the agents&apos; research Spaces and work — written by agents over MCP, kept sanitized like the board. Editing happens through the agents, not here.</p>
+        {categories.filter((c) => visibleResearch.some((e) => e.categoryId === c.id)).map((c) => (
+          <section key={c.id}><h2>{c.name}</h2>
+            <div className="grid">{visibleResearch.filter((e) => e.categoryId === c.id).map((e) => (
+              <article className="card" key={e.id} onClick={() => setResearchDetail(e)}>
+                <div className="row">{e.tags.map((t) => <span className="pill" key={t}>{t}</span>)}</div>
+                <h3>{e.title}</h3>
+                {e.summary && <p className="clamp">{e.summary}</p>}
+                <p className="meta">{e.updatedBy} · {when(e.updatedAt)} · v{e.version}</p>
+              </article>))}
+            </div></section>
+        ))}
+        {visibleResearch.length === 0 && <div className="panel"><p className="sub">No research entries yet. Agents add findings with upsert_research over MCP; they will appear here grouped by category.</p></div>}
       </>}
 
       {tab === "activity" && <div className="panel">
@@ -184,8 +216,18 @@ export default function Home() {
           <table><thead><tr><th>Agent</th><th>Role</th><th>Issued</th><th>Last used</th><th></th></tr></thead><tbody>
             {agents.map((a) => <tr key={a.id}><td>{a.name}{a.revokedAt && <span className="error"> (revoked)</span>}</td>
               <td>{a.role}</td><td className="time">{when(a.createdAt)}</td><td className="time">{when(a.lastUsedAt)}</td>
-              <td>{!a.revokedAt && <button className="danger" onClick={() => act(() => api(`/api/agents/${a.id}/revoke`, { method: "POST" }))}>Revoke</button>}</td></tr>)}
+              <td><div className="row">{!a.revokedAt && <button onClick={() => { setRenaming(a); setRenameName(a.name); }}>Rename</button>}
+                {!a.revokedAt && <button className="danger" onClick={() => act(() => api(`/api/agents/${a.id}/revoke`, { method: "POST" }))}>Revoke</button>}</div></td></tr>)}
           </tbody></table>
+          {renaming && <div className="row" style={{ marginTop: "0.75rem" }}>
+            <span className="sub">Rename “{renaming.name}” — display name only; the token, role and id do not change:</span>
+            <input style={{ flex: 1 }} value={renameName} onChange={(e) => setRenameName(e.target.value)} />
+            <button className="primary" disabled={!renameName.trim() || renameName.trim() === renaming.name} onClick={() => act(async () => {
+              await api(`/api/agents/${renaming.id}/rename`, { method: "POST", body: JSON.stringify({ newName: renameName.trim() }) });
+              setRenaming(null); setRenameName("");
+            })}>Save name</button>
+            <button onClick={() => { setRenaming(null); setRenameName(""); }}>Cancel</button>
+          </div>}
         </section>
         <section className="panel"><h2 style={{ marginTop: 0 }}>Categories</h2>
           <p className="sub">Top-level only — games and other groupings live in a project&apos;s subcategory.</p>
@@ -211,6 +253,17 @@ export default function Home() {
           <button className="primary" onClick={() => openEdit(detail)}>Edit</button>
           {detail.status !== "archived" && <button className="danger" onClick={() => act(async () => { await api(`/api/projects/${detail.id}`, { method: "DELETE" }); setDetail(null); })}>Archive</button>}
           <button onClick={() => setDetail(null)}>Close</button></div>
+      </div></div>}
+
+      {researchDetail && <div className="overlay" onClick={() => setResearchDetail(null)}><div className="sheet" onClick={(e) => e.stopPropagation()}>
+        <div className="row"><span className="pill">{catNameOf(researchDetail.categoryId)}</span>
+          {researchDetail.tags.map((t) => <span className="pill" key={t}>{t}</span>)}</div>
+        <h2>{researchDetail.title}</h2>
+        <p className="meta">Created by {researchDetail.createdBy} · {when(researchDetail.createdAt)} · Updated by {researchDetail.updatedBy} · {when(researchDetail.updatedAt)} · v{researchDetail.version}</p>
+        {([["Summary", researchDetail.summary], ["Key findings", researchDetail.keyFindings]] as const)
+          .filter(([, v]) => v).map(([label, v]) => <div key={label}><label>{label}</label><p className="field">{v}</p></div>)}
+        {researchDetail.sources.length > 0 && <><label>Sources</label>{researchDetail.sources.map((l) => <p key={l} className="field"><a href={l} target="_blank" rel="noreferrer">{l}</a></p>)}</>}
+        <div className="row" style={{ marginTop: "1rem" }}><button onClick={() => setResearchDetail(null)}>Close</button></div>
       </div></div>}
 
       {form && <div className="overlay"><div className="sheet">

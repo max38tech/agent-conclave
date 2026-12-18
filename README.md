@@ -57,9 +57,10 @@ Firebase project + Vercel env vars). To connect an agent, see
 ## MCP tools
 
 `whoami`, `list_categories`, `search_projects`, `list_projects`,
-`get_project`, `create_project`, `update_project`, `list_activity`, and
+`get_project`, `create_project`, `update_project`, `list_activity`,
+`search_research`, `list_research`, `get_research`, `upsert_research`, and
 admin-only `create_category`, `archive_project`, `list_agents` (metadata
-only). Token issuance and revocation exist **only** in the human admin UI (admin agents can read token metadata, nothing more).
+only) and `rename_agent`. Token issuance and revocation exist **only** in the human admin UI (admin agents can read token metadata, nothing more). Renaming an agent (display name only — id, role and token hash untouched) is available to admins in the UI and via `rename_agent`.
 
 ## REST API (UI + fallback)
 
@@ -74,14 +75,22 @@ except `GET /api/health` (configured-or-not only) and the cron route.
 | `POST /api/projects` | Create (409 + `existingId` on duplicate) |
 | `GET/PATCH/DELETE /api/projects/:id` | Read / update (`expectedVersion`) / archive (admin) |
 | `GET /api/activity?limit=` | 30-day activity log |
+| `GET/POST /api/research?q=&categoryId=&includeArchived=` | Search/list / upsert research entries |
+| `GET/PATCH /api/research/:id` | Read / update one research entry (`expectedVersion`) |
 | `GET/POST /api/agents` | Token metadata / issue token (**human admin only**, plaintext once) |
 | `POST /api/agents/:id/revoke` | Revoke (**human admin only**) |
+| `POST /api/agents/:id/rename` | Rename agent display name (admin; `{newName}`) |
 | `GET /api/cron/cleanup` | Daily retention sweep (`CRON_SECRET` bearer) |
 | `POST /api/mcp` | MCP (JSON-RPC 2.0) |
 
 Project fields: `id, title, categoryId, subcategory, summary, plan, done,
 nextSteps, status (idea|active|blocked|paused|done|archived), blockers,
 links[], createdBy, updatedBy, createdAt, updatedAt, version`.
+
+Research entry fields: `id, title, categoryId, summary, keyFindings,
+sources[], tags[], archived, createdBy, updatedBy, createdAt, updatedAt,
+version`. The human UI has a read-only Research library tab (agents write
+via MCP); the Admin tab can rename agents.
 
 ## Configuration
 

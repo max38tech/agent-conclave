@@ -10,6 +10,8 @@ import {
   type Project,
   type ProjectInput,
   type ProjectStatus,
+  type ResearchEntry,
+  type ResearchInput,
   type Role,
 } from "./types";
 
@@ -46,6 +48,30 @@ function links(value: unknown): string[] {
     if (url.protocol !== "https:" && url.protocol !== "http:") throw badRequest("links must be http(s) URLs");
     return v;
   });
+}
+function sources(value: unknown): string[] {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value) || value.length > 50) throw badRequest("sources must be an array of at most 50 URLs");
+  return value.map((v) => {
+    if (typeof v !== "string") throw badRequest("sources must be strings");
+    let url: URL;
+    try { url = new URL(v); } catch { throw badRequest(`Invalid source: ${v.slice(0, 80)}`); }
+    if (url.protocol !== "https:" && url.protocol !== "http:") throw badRequest("sources must be http(s) URLs");
+    return v;
+  });
+}
+function tags(value: unknown): string[] {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value) || value.length > 50) throw badRequest("tags must be an array of at most 50 strings");
+  const out: string[] = [];
+  for (const v of value) {
+    if (typeof v !== "string") throw badRequest("tags must be strings");
+    const t = v.trim();
+    if (!t) continue;
+    if (t.length > 80) throw badRequest("tags must be at most 80 characters each");
+    if (!out.includes(t)) out.push(t);
+  }
+  return out;
 }
 function status(value: unknown, fallback: ProjectStatus): ProjectStatus {
   if (value === undefined || value === null || value === "") return fallback;
@@ -91,7 +117,7 @@ export class ConclaveService {
     await pending;
   }
 
-  private async log(actor: Actor, action: string, entityType: "project" | "category" | "agent",
+  private async log(actor: Actor, action: string, entityType: "project" | "category" | "agent" | "research",
     entityId: string, summary: string, changedFields: string[] = []) {
     const at = this.now();
     await this.store.addActivity({
@@ -240,6 +266,99 @@ export class ConclaveService {
     return next;
   }
 
+  // ---- research library ---------------------------------------------------
+  async listResearch(query: { q?: string; categoryId?: string; includeArchived?: boolean } = {}): Promise<ResearchEntry[]> {
+    let entries = await this.store.listResearch();
+    if (!query.includeArchived) entries = entries.filter((e) => !e.archived);
+    if (query.categoryId) entries = entries.filter((e) => e.categoryId === query.categoryId);
+    if (query.q?.trim()) {
+      const terms = normalize(query.q).split(" ").filter(Boolean);
+      entries = entries.filter((e) => {
+        const hay = normalize([e.title, e.summary, e.keyFindings, e.categoryId, e.tags.join(" ")].join(" "));
+        return terms.every((t) => hay.includes(t));
+      });
+    }
+    return entries.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  }
+  /** Search is listResearch with a text query — one code path, no drift. */
+  async searchResearch(q: string, rest: { categoryId?: string; includeArchived?: boolean } = {}) {
+    return this.listResearch({ ...rest, q });
+  }
+  async getResearch(id: string) {
+    const e = await this.store.getResearch(id);
+    if (!e) throw notFound(`Research entry ${id} not found`);
+    return e;
+  }
+
+  /** Create when no id is given, update when id is given. Mirrors the
+   *  project rules: search-before-create duplicates are 409 + existingId,
+   *  updates honor expectedVersion. */
+  async upsertResearch(actor: Actor, input: ResearchInput, expectedVersion?: number): Promise<ResearchEntry> {
+    const id = str(input.id, "id", 64);
+    if (!id) {
+      const title = str(input.title, "title", 300);
+      if (!title) throw badRequest("title is required");
+      const categoryId = str(input.categoryId, "categoryId", 64);
+      await this.requireCategory(categoryId);
+      const at = this.iso();
+      const entry: ResearchEntry = {
+        id: randomUUID(), title, categoryId,
+        summary: str(input.summary, "summary"), keyFindings: str(input.keyFindings, "keyFindings"),
+        sources: sources(input.sources), tags: tags(input.tags),
+        uniqueKey: uniqueKeyFor(title, categoryId, ""),
+        archived: false,
+        createdBy: actor.name, updatedBy: actor.name, createdAt: at, updatedAt: at, version: 1,
+      };
+      const result = await this.store.insertResearch(entry);
+      if (!result.ok) {
+        throw conflict(
+          `A research entry with this title already exists in that category. Update it instead of duplicating.`,
+          { existingId: result.existingId },
+        );
+      }
+      await this.log(actor, "research.create", "research", entry.id,
+        `${actor.name} created research "${title}" (${categoryId})`,
+        ["title", "categoryId", "summary", "keyFindings", "sources", "tags"]);
+      return entry;
+    }
+
+    const current = await this.getResearch(id);
+    if (expectedVersion !== undefined && expectedVersion !== current.version) {
+      throw conflict(`Version conflict: research entry is at version ${current.version}, you expected ${expectedVersion}. Re-read it and retry.`,
+        { currentVersion: current.version });
+    }
+    const next: ResearchEntry = { ...current };
+    const changed: string[] = [];
+    const fields = ["title", "categoryId", "summary", "keyFindings", "sources", "tags"] as const;
+    for (const field of fields) {
+      if (!(field in input) || input[field] === undefined) continue;
+      const value =
+        field === "sources" ? sources(input.sources)
+        : field === "tags" ? tags(input.tags)
+        : str(input[field], field, field === "title" ? 300 : field === "categoryId" ? 64 : 20000);
+      if (JSON.stringify(value) !== JSON.stringify(current[field])) {
+        (next as unknown as Record<string, unknown>)[field] = value;
+        changed.push(field);
+      }
+    }
+    if (!next.title) throw badRequest("title cannot be empty");
+    if (changed.includes("categoryId")) await this.requireCategory(next.categoryId);
+    if (changed.length === 0) return current;
+    next.uniqueKey = uniqueKeyFor(next.title, next.categoryId, "");
+    next.updatedBy = actor.name;
+    next.updatedAt = this.iso();
+    next.version = current.version + 1;
+    const result = await this.store.replaceResearch(next, current.version);
+    if (!result.ok) {
+      if (result.reason === "duplicate") throw conflict("That title already exists in that category.", { existingId: result.existingId });
+      if (result.reason === "notfound") throw notFound(`Research entry ${id} not found`);
+      throw conflict("Version conflict: the research entry changed underneath you. Re-read it and retry.");
+    }
+    await this.log(actor, "research.update", "research", id,
+      `${actor.name} updated research "${next.title}" (${changed.join(", ")})`, changed);
+    return next;
+  }
+
   // ---- agents / tokens (admin UI only for issuance) ---------------------
   async listAgents(actor: Actor): Promise<AgentPublic[]> {
     this.requireAdmin(actor);
@@ -277,6 +396,25 @@ export class ConclaveService {
       record.revokedAt = this.iso();
       await this.store.updateAgent(record);
       await this.log(actor, "agent.token.revoke", "agent", id, `${actor.name} revoked agent "${record.name}"`);
+    }
+    const { tokenHash: _hash, ...agent } = record;
+    return agent;
+  }
+
+  /** Rename an agent's display name. Admin only (human or admin agent);
+   *  id, role and token hash are untouched, so the agent's existing token
+   *  keeps working — only the name it resolves to changes. */
+  async renameAgent(actor: Actor, id: string, newName: unknown): Promise<AgentPublic> {
+    this.requireAdmin(actor);
+    const name = str(newName, "newName", 80);
+    if (!name) throw badRequest("newName is required");
+    const record = await this.store.getAgent(id);
+    if (!record) throw notFound("Agent not found");
+    if (record.name !== name) {
+      const oldName = record.name;
+      record.name = name;
+      await this.store.updateAgent(record);
+      await this.log(actor, "agent.rename", "agent", id, `${actor.name} renamed agent "${oldName}" to "${name}"`);
     }
     const { tokenHash: _hash, ...agent } = record;
     return agent;

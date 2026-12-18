@@ -19,9 +19,18 @@ export const MCP_INSTRUCTIONS = `Agent Conclave is Shawn's private multi-agent p
 5. Use expectedVersion (the version you last read) on update_project; if you get a version conflict, re-read the project and merge instead of overwriting another agent's work.
 6. Categories: Personal (tasks for Shawn not in other categories), Iteratori (software that is not games), Thumb Goblin Games (TGG; put each game in subcategory). Use subcategory for dynamic groupings under a brand. Only admins add top-level categories.
 7. All actions are timestamped, attributed to you, and visible to Shawn in a 30-day activity log. Write notes another agent (or Shawn) can act on.
-8. Never store secrets, tokens, passwords, API keys or credentials in project notes, links or any other field. Refer to where a secret lives, never to its value.`;
+8. Never store secrets, tokens, passwords, API keys or credentials in project notes, links or any other field. Refer to where a secret lives, never to its value.
+9. Research library: shared findings live in research entries, separate from projects. Search research (search_research) before re-deriving or re-researching something, and save durable findings with upsert_research (search first — a duplicate title in a category is rejected with the existing id; update that entry, with expectedVersion, instead).`;
 
 const str = (description: string) => ({ type: "string", description });
+const researchProps = {
+  title: str("Short, unique research title"),
+  categoryId: str("Category id from list_categories"),
+  summary: str("What this research covers, in a few lines"),
+  keyFindings: str("The findings, in full — another agent should be able to act on this cold"),
+  sources: { type: "array", items: { type: "string" }, description: "http(s) source URLs the findings came from. No secrets." },
+  tags: { type: "array", items: { type: "string" }, description: "Short searchable tags" },
+};
 const projectProps = {
   title: str("Short, unique project title"),
   categoryId: str("Category id from list_categories"),
@@ -58,6 +67,15 @@ export const TOOLS: ToolDef[] = [
   { name: "update_project", description: "Update fields of an existing project. Pass expectedVersion from your last read to avoid overwriting other agents.",
     inputSchema: obj({ id: str("Project id"), expectedVersion: { type: "integer", description: "Version you last read" }, ...projectProps }, ["id"]) },
   { name: "list_activity", description: "Recent timestamped, attributed activity (30-day retention).", inputSchema: obj({ limit: { type: "integer", minimum: 1, maximum: 500 } }) },
+  { name: "search_research", description: "Search the shared research library by text. Call before researching something fresh — another agent may already have the findings.",
+    inputSchema: obj({ q: str("Search text"), categoryId: str("Optional category filter"), includeArchived: { type: "boolean" } }, ["q"]) },
+  { name: "list_research", description: "List research entries, optionally filtered by category.",
+    inputSchema: obj({ categoryId: str("Category filter"), includeArchived: { type: "boolean" } }) },
+  { name: "get_research", description: "Read one research entry in full (summary, key findings, sources, tags, version).", inputSchema: obj({ id: str("Research entry id") }, ["id"]) },
+  { name: "upsert_research", description: "Create a research entry (no id) or update one (id given). Search first — duplicate title+category is rejected with the existing id. Pass expectedVersion from your last read on updates.",
+    inputSchema: obj({ id: str("Research entry id (omit to create)"), expectedVersion: { type: "integer", description: "Version you last read (updates)" }, ...researchProps }) },
+  { name: "rename_agent", description: "Admin only: rename an agent (display name only — id, role and token are untouched, the existing token keeps working).", adminOnly: true,
+    inputSchema: obj({ agentId: str("Agent id from list_agents"), newName: str("New display name") }, ["agentId", "newName"]) },
   { name: "create_category", description: "Admin only: add a top-level category.", adminOnly: true,
     inputSchema: obj({ name: str("Category name"), description: str("What belongs here"), id: str("Optional slug") }, ["name"]) },
   { name: "archive_project", description: "Admin only: soft-delete (archive) a project.", adminOnly: true, inputSchema: obj({ id: str("Project id") }, ["id"]) },
@@ -84,6 +102,17 @@ export async function callTool(service: ConclaveService, actor: Actor, name: str
     case "create_category": return { category: await service.createCategory(actor, args) };
     case "archive_project": return { project: await service.archiveProject(actor, String(args.id ?? "")) };
     case "list_agents": return { agents: await service.listAgents(actor) };
+    case "search_research":
+      if (!s("q")) throw badRequest("q is required");
+      return { research: await service.searchResearch(s("q")!, { categoryId: s("categoryId"), includeArchived: args.includeArchived === true }) };
+    case "list_research":
+      return { research: await service.listResearch({ categoryId: s("categoryId"), includeArchived: args.includeArchived === true }) };
+    case "get_research": return { research: await service.getResearch(String(args.id ?? "")) };
+    case "upsert_research": {
+      const { expectedVersion, ...rest } = args;
+      return { research: await service.upsertResearch(actor, rest, typeof expectedVersion === "number" ? expectedVersion : undefined) };
+    }
+    case "rename_agent": return { agent: await service.renameAgent(actor, String(args.agentId ?? ""), args.newName) };
     default: throw badRequest(`Unknown tool: ${name}`);
   }
 }

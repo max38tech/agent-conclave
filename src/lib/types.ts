@@ -40,6 +40,26 @@ export interface Project {
   version: number;
 }
 
+export interface ResearchEntry {
+  id: string;
+  title: string;
+  categoryId: string;
+  summary: string;
+  /** Long-form findings another agent can act on cold. */
+  keyFindings: string;
+  /** http(s) source URLs the findings came from. */
+  sources: string[];
+  tags: string[];
+  /** Normalized title+category; enforced unique for non-archived records. */
+  uniqueKey: string;
+  archived: boolean;
+  createdBy: string;
+  updatedBy: string;
+  createdAt: string;
+  updatedAt: string;
+  version: number;
+}
+
 export interface AgentRecord {
   id: string;
   name: string;
@@ -63,10 +83,21 @@ export interface ActivityEntry {
   actorName: string;
   actorRole: Role;
   action: string;
-  entityType: "project" | "category" | "agent";
+  entityType: "project" | "category" | "agent" | "research";
   entityId: string;
   summary: string;
   changedFields: string[];
+}
+
+export interface ResearchInput {
+  id?: unknown;
+  title?: unknown;
+  categoryId?: unknown;
+  summary?: unknown;
+  keyFindings?: unknown;
+  sources?: unknown;
+  tags?: unknown;
+  [key: string]: unknown;
 }
 
 export interface ProjectInput {

@@ -188,6 +188,99 @@ describe("projects", () => {
   });
 });
 
+describe("research library", () => {
+  it("upsert creates, search finds it, duplicate create is 409 + existing id", async () => {
+    const { actor } = await makeAgent("Scout");
+    const e = await service.upsertResearch(actor, {
+      title: "JP Tutor influencer findings", categoryId: "iteratori",
+      summary: "Creator outreach research", keyFindings: "Three creators fit the terms.",
+      sources: ["https://example.com/report"], tags: ["jp-tutor", "creators"],
+    });
+    expect(e).toMatchObject({ version: 1, createdBy: "Scout", archived: false });
+    expect((await service.searchResearch("influencer")).map((x) => x.id)).toEqual([e.id]);
+    expect((await service.searchResearch("creators")).map((x) => x.id)).toEqual([e.id]);
+    let err: HttpError | undefined;
+    try { await service.upsertResearch(shawn, { title: "jp tutor influencer FINDINGS", categoryId: "iteratori" }); }
+    catch (x) { err = x as HttpError; }
+    expect(err?.status).toBe(409);
+    expect(err?.extra.existingId).toBe(e.id);
+    // Same title in a different category is a different entry.
+    await service.upsertResearch(actor, { title: "JP Tutor influencer findings", categoryId: "personal" });
+    expect(await service.listResearch()).toHaveLength(2);
+  });
+  it("update honors expectedVersion, bumps version, attributes and logs", async () => {
+    const { actor } = await makeAgent("Scout");
+    const e = await service.upsertResearch(actor, { title: "GCP map notes", categoryId: "personal", keyFindings: "v1" });
+    clock = new Date("2026-12-16T16:00:00.000Z");
+    const updated = await service.upsertResearch(shawn, { id: e.id, keyFindings: "v2", tags: ["gcp"] }, 1);
+    expect(updated).toMatchObject({ version: 2, updatedBy: "Shawn", keyFindings: "v2", tags: ["gcp"], updatedAt: clock.toISOString() });
+    expect(await status(service.upsertResearch(shawn, { id: e.id, keyFindings: "stale" }, 1))).toBe(409);
+    expect((await service.getResearch(e.id)).keyFindings).toBe("v2");
+    const activity = await service.listActivity();
+    expect(activity.some((a) => a.action === "research.create" && a.entityType === "research" && a.actorName === "Scout")).toBe(true);
+    expect(activity.some((a) => a.action === "research.update" && a.changedFields.includes("keyFindings"))).toBe(true);
+  });
+  it("validates category and sources; unknown id is 404", async () => {
+    expect(await status(service.upsertResearch(shawn, { title: "X", categoryId: "nope" }))).toBe(400);
+    expect(await status(service.upsertResearch(shawn, { title: "X", categoryId: "personal", sources: ["javascript:alert(1)"] }))).toBe(400);
+    expect(await status(service.upsertResearch(shawn, { id: "missing", summary: "x" }))).toBe(404);
+    expect(await status(service.getResearch("missing"))).toBe(404);
+  });
+  it("editors can use research tools over MCP; tool lists grow correctly", async () => {
+    const { actor: editor } = await makeAgent("Scout");
+    const call = (actor: Actor, name: string, args: object) =>
+      handleMcp(service, actor, { jsonrpc: "2.0", id: 9, method: "tools/call", params: { name, arguments: args } }) as Promise<any>;
+    const created = await call(editor, "upsert_research", { title: "MCP research", categoryId: "personal", keyFindings: "found it" });
+    expect(created.result.isError).toBe(false);
+    const found = await call(editor, "search_research", { q: "MCP research" });
+    expect(found.result.structuredContent.research).toHaveLength(1);
+    const editorList = await handleMcp(service, editor, { jsonrpc: "2.0", id: 10, method: "tools/list" }) as any;
+    expect(editorList.result.tools.map((t: any) => t.name)).toHaveLength(12);
+    expect(editorList.result.tools.map((t: any) => t.name)).not.toContain("rename_agent");
+    const adminList = await handleMcp(service, shawn, { jsonrpc: "2.0", id: 11, method: "tools/list" }) as any;
+    expect(adminList.result.tools.map((t: any) => t.name)).toHaveLength(16);
+    expect(adminList.result.tools.map((t: any) => t.name)).toContain("rename_agent");
+  });
+});
+
+describe("rename agent", () => {
+  it("admin renames; id/role/hash untouched, token keeps working under the new name, rename is logged", async () => {
+    const { agent, token } = await makeAgent("Urkle");
+    const before = await store.getAgent(agent.id);
+    const renamed = await service.renameAgent(shawn, agent.id, "Urkel");
+    expect(renamed).toMatchObject({ id: agent.id, name: "Urkel", role: "editor" });
+    const after = await store.getAgent(agent.id);
+    expect(after!.tokenHash).toBe(before!.tokenHash);
+    expect(after!.role).toBe(before!.role);
+    expect((await resolveActor(token, store, noHuman, {})).name).toBe("Urkel");
+    const entry = (await service.listActivity()).find((a) => a.action === "agent.rename")!;
+    expect(entry).toMatchObject({ actorName: "Shawn", entityType: "agent", entityId: agent.id });
+    expect(entry.summary).toContain("Urkle");
+    expect(entry.summary).toContain("Urkel");
+  });
+  it("editor rename is 403 'Admin role required'; unknown agent is 404; empty name is 400", async () => {
+    const { actor: editor, agent } = await makeAgent("Scout");
+    let err: HttpError | undefined;
+    try { await service.renameAgent(editor, agent.id, "New"); } catch (e) { err = e as HttpError; }
+    expect(err?.status).toBe(403);
+    expect(err?.message).toBe("Admin role required");
+    expect(await status(service.renameAgent(shawn, "missing", "New"))).toBe(404);
+    expect(await status(service.renameAgent(shawn, agent.id, "  "))).toBe(400);
+  });
+  it("rename_agent over MCP: editor denied, admin works", async () => {
+    const { actor: editor } = await makeAgent("Scout");
+    const { agent: target } = await makeAgent("Target");
+    const call = (actor: Actor, args: object) =>
+      handleMcp(service, actor, { jsonrpc: "2.0", id: 12, method: "tools/call", params: { name: "rename_agent", arguments: args } }) as Promise<any>;
+    const denied = await call(editor, { agentId: target.id, newName: "Nope" });
+    expect(denied.result.isError).toBe(true);
+    expect(JSON.parse(denied.result.content[0].text).error).toBe("Admin role required");
+    const ok = await call(shawn, { agentId: target.id, newName: "Renamed" });
+    expect(ok.result.isError).toBe(false);
+    expect(ok.result.structuredContent.agent.name).toBe("Renamed");
+  });
+});
+
 describe("activity retention", () => {
   it("entries expire 30 days out and cleanup deletes only expired ones", async () => {
     await service.createProject(shawn, { title: "Old news", categoryId: "personal" });

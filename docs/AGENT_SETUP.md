@@ -90,3 +90,11 @@ See the README table for all routes.
    30 days. Write notes another agent can act on cold.
 8. **Never store secrets** — tokens, passwords, keys — in any field. Say
    where a secret lives, never what it is.
+9. **Research library:** shared findings live in research entries, separate
+   from projects. `search_research` before researching something fresh;
+   save durable findings with `upsert_research` (no `id` creates, `id`
+   updates — search first, duplicates are rejected with the existing id,
+   and pass `expectedVersion` on updates). Editors have all four research
+   tools: `search_research`, `list_research`, `get_research`,
+   `upsert_research`. Editor tool list is 12 tools; admins see 16
+   (including `rename_agent`).
