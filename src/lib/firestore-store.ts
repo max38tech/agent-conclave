@@ -1,8 +1,11 @@
 import { createHash } from "node:crypto";
 import { Timestamp, type Firestore } from "@google-cloud/firestore";
 import { getFirestoreDb } from "./firebase-admin";
-import type { ActivityEntry, AgentRecord, Category, Project, ResearchEntry } from "./types";
-import type { InsertProjectResult, InsertResearchResult, ReplaceProjectResult, ReplaceResearchResult, Store } from "./store";
+import type { ActivityEntry, AgentRecord, Category, Project, ResearchEntry, Task } from "./types";
+import { TASK_TERMINAL_STATUSES } from "./types";
+import type { InsertProjectResult, InsertResearchResult, InsertTaskResult, ReplaceProjectResult, ReplaceResearchResult, ReplaceTaskResult, Store } from "./store";
+
+const isTerminalTask = (t: Task) => (TASK_TERMINAL_STATUSES as readonly string[]).includes(t.status);
 
 const keyDocId = (uniqueKey: string) => createHash("sha256").update(uniqueKey).digest("hex");
 
@@ -143,6 +146,58 @@ export class FirestoreStore implements Store {
         tx.set(newKeyRef, { entryId: e.id, uniqueKey: e.uniqueKey });
       }
       tx.set(entryRef, e);
+      return { ok: true as const };
+    });
+  }
+
+  async listTasks(): Promise<Task[]> {
+    const snap = await this.col("tasks").get();
+    return snap.docs.map((d) => d.data() as Task);
+  }
+  async getTask(id: string): Promise<Task | null> {
+    const d = await this.col("tasks").doc(id).get();
+    return d.exists ? (d.data() as Task) : null;
+  }
+  async insertTask(t: Task): Promise<InsertTaskResult> {
+    const taskRef = this.col("tasks").doc(t.id);
+    const keyRef = this.col("taskUniqueKeys").doc(keyDocId(t.uniqueKey));
+    return this.db.runTransaction(async (tx) => {
+      if (!isTerminalTask(t)) {
+        const key = await tx.get(keyRef);
+        if (key.exists) return { ok: false as const, existingId: String(key.data()!.taskId) };
+        tx.set(keyRef, { taskId: t.id, uniqueKey: t.uniqueKey });
+      }
+      tx.set(taskRef, t);
+      return { ok: true as const };
+    });
+  }
+  async replaceTask(t: Task, expectedVersion: number): Promise<ReplaceTaskResult> {
+    const taskRef = this.col("tasks").doc(t.id);
+    return this.db.runTransaction(async (tx) => {
+      const snap = await tx.get(taskRef);
+      if (!snap.exists) return { ok: false as const, reason: "notfound" as const };
+      const current = snap.data() as Task;
+      if (current.version !== expectedVersion) return { ok: false as const, reason: "version" as const };
+
+      const oldKeyRef = this.col("taskUniqueKeys").doc(keyDocId(current.uniqueKey));
+      const newKeyRef = this.col("taskUniqueKeys").doc(keyDocId(t.uniqueKey));
+      const keyChanged = current.uniqueKey !== t.uniqueKey;
+      // All reads before any writes (Firestore transaction rule).
+      const oldKey = !isTerminalTask(current) ? await tx.get(oldKeyRef) : null;
+      const newKey =
+        !isTerminalTask(t) && (keyChanged || isTerminalTask(current))
+          ? await tx.get(newKeyRef)
+          : null;
+      if (newKey?.exists && newKey.data()!.taskId !== t.id) {
+        return { ok: false as const, reason: "duplicate" as const, existingId: String(newKey.data()!.taskId) };
+      }
+      if (oldKey?.exists && oldKey.data()!.taskId === t.id && (keyChanged || isTerminalTask(t))) {
+        tx.delete(oldKeyRef);
+      }
+      if (!isTerminalTask(t) && (keyChanged || isTerminalTask(current))) {
+        tx.set(newKeyRef, { taskId: t.id, uniqueKey: t.uniqueKey });
+      }
+      tx.set(taskRef, t);
       return { ok: true as const };
     });
   }

@@ -235,10 +235,10 @@ describe("research library", () => {
     const found = await call(editor, "search_research", { q: "MCP research" });
     expect(found.result.structuredContent.research).toHaveLength(1);
     const editorList = await handleMcp(service, editor, { jsonrpc: "2.0", id: 10, method: "tools/list" }) as any;
-    expect(editorList.result.tools.map((t: any) => t.name)).toHaveLength(12);
+    expect(editorList.result.tools.map((t: any) => t.name)).toHaveLength(17);
     expect(editorList.result.tools.map((t: any) => t.name)).not.toContain("rename_agent");
     const adminList = await handleMcp(service, shawn, { jsonrpc: "2.0", id: 11, method: "tools/list" }) as any;
-    expect(adminList.result.tools.map((t: any) => t.name)).toHaveLength(16);
+    expect(adminList.result.tools.map((t: any) => t.name)).toHaveLength(22);
     expect(adminList.result.tools.map((t: any) => t.name)).toContain("rename_agent");
   });
 });
@@ -428,5 +428,192 @@ describe("board view fields", () => {
     const updateSchema = list.result.tools.find((t: any) => t.name === "update_project");
     expect(Object.keys(updateSchema.inputSchema.properties)).toEqual(expect.arrayContaining(
       ["progressPercent", "boardStatus", "actionNeeded", "assignments"]));
+  });
+});
+
+describe("tasks", () => {
+  const baseTask = {
+    title: "Check the staging deploy", scope: ["read-only-check"], payload: "Open the staging URL and report.",
+    stopRules: "Stop if login is required.", evidenceRequired: "HTTP status + screenshot note", etaMinutes: 5,
+  };
+  it("create computes expiresAt from etaMinutes, stamps identity from the actor, generates a packetId", async () => {
+    const { actor: ares } = await makeAgent("Ares", "admin");
+    const { agent: gobby } = await makeAgent("Gobby");
+    const t = await service.createTask(ares, { ...baseTask, assignedTo: gobby.id });
+    expect(t).toMatchObject({
+      status: "open", version: 1, createdBy: "Ares", createdById: ares.id,
+      assignedTo: gobby.id, assignedToName: "Gobby", projectId: "", overdue: false,
+      acknowledgedAt: null, completedAt: null, result: "",
+    });
+    expect(t.packetId).toMatch(/^T-[0-9A-F]{8}$/);
+    expect(t.createdAt).toBe(clock.toISOString());
+    expect(t.expiresAt).toBe("2026-12-16T13:05:00.000Z"); // createdAt + 5 minutes
+    // Assignee can also be addressed by exact name.
+    const byName = await service.createTask(ares, { ...baseTask, title: "Second", assignedTo: "Gobby" });
+    expect(byName.assignedTo).toBe(gobby.id);
+    const activity = await service.listActivity();
+    expect(activity.some((a) => a.action === "task.create" && a.entityType === "task" && a.actorName === "Ares")).toBe(true);
+  });
+  it("rejects gated and unknown scopes — a task can never authorize them", async () => {
+    const { actor: ares } = await makeAgent("Ares", "admin");
+    const { agent: gobby } = await makeAgent("Gobby");
+    for (const gated of ["spending", "posting", "outreach", "credentials", "deletions", "publishing", "anything"]) {
+      expect(await status(service.createTask(ares, { ...baseTask, assignedTo: gobby.id, scope: [gated] }))).toBe(400);
+    }
+    expect(await status(service.createTask(ares, { ...baseTask, assignedTo: gobby.id, scope: ["research", "spending"] }))).toBe(400);
+    expect(await status(service.createTask(ares, { ...baseTask, assignedTo: gobby.id, scope: [] }))).toBe(400);
+    expect(await status(service.createTask(ares, { ...baseTask, assignedTo: gobby.id, scope: "research" }))).toBe(400);
+    // The full standing-approval enum is accepted.
+    const ok = await service.createTask(ares, {
+      ...baseTask, assignedTo: gobby.id,
+      scope: ["research", "drafting", "staging", "spec-writing", "read-only-check", "local-build"],
+    });
+    expect(ok.scope).toHaveLength(6);
+  });
+  it("validates etaMinutes, assignee and project link", async () => {
+    const { actor: ares } = await makeAgent("Ares", "admin");
+    const { agent: gobby } = await makeAgent("Gobby");
+    for (const bad of [0, -5, 2.5, "5", undefined, 10081]) {
+      expect(await status(service.createTask(ares, { ...baseTask, assignedTo: gobby.id, etaMinutes: bad }))).toBe(400);
+    }
+    expect(await status(service.createTask(ares, { ...baseTask, assignedTo: "Nobody" }))).toBe(400);
+    expect(await status(service.createTask(ares, { ...baseTask, assignedTo: gobby.id, projectId: "missing" }))).toBe(400);
+    const p = await service.createProject(ares, { title: "Linked project", categoryId: "personal" });
+    const t = await service.createTask(ares, { ...baseTask, assignedTo: gobby.id, projectId: p.id });
+    expect(t.projectId).toBe(p.id);
+    expect((await service.listTasks({ projectId: p.id })).map((x) => x.id)).toEqual([t.id]);
+  });
+  it("only admins create tasks — editors cannot task anyone, not even themselves", async () => {
+    const { actor: editor, agent } = await makeAgent("Gobby");
+    expect(await status(service.createTask(editor, { ...baseTask, assignedTo: agent.id }))).toBe(403);
+    expect(await status(service.createTask(editor, { ...baseTask, assignedTo: "Gobby" }))).toBe(403);
+    const { actor: ares } = await makeAgent("Ares", "admin");
+    await service.createTask(ares, { ...baseTask, assignedTo: agent.id }); // admin agent can
+    await service.createTask(shawn, { ...baseTask, title: "From Shawn", assignedTo: agent.id }); // human admin can
+    expect(await service.listTasks({ assignedTo: agent.id })).toHaveLength(2);
+  });
+  it("duplicate open packetId is 409 + existing id; completing frees the packetId", async () => {
+    const { actor: ares } = await makeAgent("Ares", "admin");
+    const { agent: gobby, actor: gobbyActor } = await makeAgent("Gobby");
+    const t = await service.createTask(ares, { ...baseTask, packetId: "NE-2", assignedTo: gobby.id });
+    let err: HttpError | undefined;
+    try { await service.createTask(ares, { ...baseTask, packetId: "ne-2", assignedTo: gobby.id }); }
+    catch (e) { err = e as HttpError; }
+    expect(err?.status).toBe(409);
+    expect(err?.extra.existingId).toBe(t.id);
+    await service.completeTask(gobbyActor, t.id, { result: "Checked: 200 OK, screenshot in reply." });
+    const again = await service.createTask(ares, { ...baseTask, packetId: "NE-2", title: "Round two", assignedTo: gobby.id });
+    expect(again.id).not.toBe(t.id);
+  });
+  it("lifecycle: ack stamps acknowledgedAt, transitions are enforced, complete requires a result", async () => {
+    const { actor: ares } = await makeAgent("Ares", "admin");
+    const { agent: gobby, actor: gobbyActor } = await makeAgent("Gobby");
+    const { actor: other } = await makeAgent("Donki");
+    const t = await service.createTask(ares, { ...baseTask, packetId: "LC-1", assignedTo: gobby.id });
+    // A non-assignee editor can read but not touch the task.
+    expect((await service.getTask(t.id)).status).toBe("open");
+    expect(await status(service.acknowledgeTask(other, t.id))).toBe(403);
+    expect(await status(service.updateTask(other, t.id, { status: "in-progress" }))).toBe(403);
+    // open -> done directly is not a legal transition, and done needs a result anyway.
+    expect(await status(service.updateTask(gobbyActor, t.id, { status: "done", result: "x" }))).toBe(400);
+    clock = new Date("2026-12-16T13:02:00.000Z");
+    const acked = await service.acknowledgeTask(gobbyActor, t.id, 1);
+    expect(acked).toMatchObject({ status: "acknowledged", acknowledgedAt: clock.toISOString(), version: 2 });
+    // Ack is idempotent once acknowledged.
+    expect((await service.acknowledgeTask(gobbyActor, t.id)).version).toBe(2);
+    const started = await service.updateTask(gobbyActor, t.id, { status: "in-progress" }, 2);
+    expect(started.status).toBe("in-progress");
+    const blocked = await service.updateTask(gobbyActor, t.id, { status: "blocked", blockers: "Waiting on staging credentials — asked Ares." }, 3);
+    expect(blocked).toMatchObject({ status: "blocked", version: 4 });
+    // Assignees cannot edit packet fields; admins can.
+    expect(await status(service.updateTask(gobbyActor, t.id, { payload: "rewritten" }))).toBe(403);
+    const resumed = await service.updateTask(ares, t.id, { status: "in-progress", payload: "Updated packet." }, 4);
+    expect(resumed).toMatchObject({ status: "in-progress", payload: "Updated packet.", version: 5 });
+    // Completion requires a result.
+    expect(await status(service.completeTask(gobbyActor, t.id, { result: "  " }))).toBe(400);
+    clock = new Date("2026-12-16T13:04:00.000Z");
+    const done = await service.completeTask(gobbyActor, t.id, { result: "Staging returns 200; screenshot attached." }, 5);
+    expect(done).toMatchObject({ status: "done", completedAt: clock.toISOString(), version: 6, overdue: false });
+    // Terminal tasks refuse further changes.
+    expect(await status(service.updateTask(ares, t.id, { status: "in-progress" }))).toBe(400);
+    expect(await status(service.acknowledgeTask(gobbyActor, t.id))).toBe(400);
+    expect(await status(service.completeTask(gobbyActor, t.id, { result: "again" }))).toBe(400);
+    const activity = await service.listActivity();
+    expect(activity.some((a) => a.action === "task.acknowledge" && a.entityType === "task")).toBe(true);
+    expect(activity.some((a) => a.action === "task.complete" && a.actorName === "Gobby")).toBe(true);
+  });
+  it("expiry is derived: past-ETA tasks read expired/overdue, filter as expired, and can still complete", async () => {
+    const { actor: ares } = await makeAgent("Ares", "admin");
+    const { agent: gobby, actor: gobbyActor } = await makeAgent("Gobby");
+    const t = await service.createTask(ares, { ...baseTask, packetId: "EX-1", assignedTo: gobby.id, etaMinutes: 5 });
+    expect((await service.getTask(t.id)).status).toBe("open");
+    clock = new Date("2026-12-16T13:06:00.000Z"); // one minute past the ETA
+    const read = await service.getTask(t.id);
+    expect(read).toMatchObject({ status: "expired", overdue: true });
+    // The stored record keeps its working status — expiry never cancels work.
+    expect((await store.getTask(t.id))!.status).toBe("open");
+    expect((await service.listTasks({ status: "expired" })).map((x) => x.id)).toEqual([t.id]);
+    expect((await service.listTasks({ assignedTo: gobby.id })).map((x) => x.id)).toEqual([t.id]);
+    // "expired" can never be set by hand.
+    expect(await status(service.updateTask(ares, t.id, { status: "expired" }))).toBe(400);
+    // Completing an overdue task works and clears the overdue flag.
+    const done = await service.completeTask(gobbyActor, t.id, { result: "Late but done." });
+    expect(done).toMatchObject({ status: "done", overdue: false });
+    expect((await service.listTasks({ status: "expired" }))).toHaveLength(0);
+    // Admin ETA extension recomputes expiresAt from createdAt.
+    const t2 = await service.createTask(ares, { ...baseTask, packetId: "EX-2", assignedTo: gobby.id, etaMinutes: 5 });
+    const extended = await service.updateTask(ares, t2.id, { etaMinutes: 30 }, 1);
+    expect(extended.expiresAt).toBe("2026-12-16T13:36:00.000Z"); // t2 createdAt 13:06 + 30m
+    expect(extended.overdue).toBe(false);
+  });
+  it("update honors expectedVersion with 409 and logs changed fields", async () => {
+    const { actor: ares } = await makeAgent("Ares", "admin");
+    const { agent: gobby, actor: gobbyActor } = await makeAgent("Gobby");
+    const t = await service.createTask(ares, { ...baseTask, packetId: "VC-1", assignedTo: gobby.id });
+    await service.updateTask(gobbyActor, t.id, { status: "in-progress" }, 1);
+    expect(await status(service.updateTask(gobbyActor, t.id, { blockers: "stale write" }, 1))).toBe(409);
+    expect((await service.getTask(t.id)).blockers).toBe("");
+    // Admin withdraw closes the task and frees the packetId.
+    const withdrawn = await service.updateTask(ares, t.id, { status: "withdrawn" }, 2);
+    expect(withdrawn.status).toBe("withdrawn");
+    expect(await service.listTasks({ assignedTo: gobby.id })).toHaveLength(0);
+    expect((await service.listTasks({ assignedTo: gobby.id, includeClosed: true })).map((x) => x.id)).toEqual([t.id]);
+  });
+  it("MCP round trip: admin creates, assignee acks + completes, tool lists are right", async () => {
+    const { actor: ares } = await makeAgent("Ares", "admin");
+    const { actor: gobby, agent: gobbyAgent } = await makeAgent("Gobby");
+    const call = (actor: Actor, name: string, args: object) =>
+      handleMcp(service, actor, { jsonrpc: "2.0", id: 31, method: "tools/call", params: { name, arguments: args } }) as Promise<any>;
+    // Editors do not even see create_task.
+    const editorTools = await handleMcp(service, gobby, { jsonrpc: "2.0", id: 32, method: "tools/list" }) as any;
+    const editorNames = editorTools.result.tools.map((t: any) => t.name);
+    expect(editorNames).toHaveLength(17);
+    expect(editorNames).not.toContain("create_task");
+    expect(editorNames).toEqual(expect.arrayContaining(["list_tasks", "get_task", "update_task", "acknowledge_task", "complete_task"]));
+    const adminTools = await handleMcp(service, ares, { jsonrpc: "2.0", id: 33, method: "tools/list" }) as any;
+    expect(adminTools.result.tools.map((t: any) => t.name)).toHaveLength(22);
+    expect(adminTools.result.tools.map((t: any) => t.name)).toContain("create_task");
+    // Editor calling create_task anyway gets a tool error.
+    const denied = await call(gobby, "create_task", { ...baseTask, assignedTo: gobbyAgent.id });
+    expect(denied.result.isError).toBe(true);
+    const created = await call(ares, "create_task", { ...baseTask, packetId: "MCP-1", assignedTo: gobbyAgent.id });
+    expect(created.result.isError).toBe(false);
+    const task = created.result.structuredContent.task;
+    expect(task).toMatchObject({ packetId: "MCP-1", status: "open", assignedToName: "Gobby" });
+    // list_tasks defaults to the caller's own live tasks.
+    expect((await call(gobby, "list_tasks", {})).result.structuredContent.tasks.map((x: any) => x.id)).toEqual([task.id]);
+    expect((await call(ares, "list_tasks", {})).result.structuredContent.tasks).toHaveLength(0);
+    expect((await call(ares, "list_tasks", { assignedTo: "all" })).result.structuredContent.tasks).toHaveLength(1);
+    const acked = await call(gobby, "acknowledge_task", { id: task.id, expectedVersion: 1 });
+    expect(acked.result.structuredContent.task).toMatchObject({ status: "acknowledged", version: 2 });
+    const done = await call(gobby, "complete_task", { id: task.id, result: "200 OK confirmed.", expectedVersion: 2 });
+    expect(done.result.structuredContent.task).toMatchObject({ status: "done", version: 3 });
+    // Gated scope over MCP is a readable tool error naming the rule.
+    const gated = await call(ares, "create_task", { ...baseTask, assignedTo: gobbyAgent.id, scope: ["spending"] });
+    expect(gated.result.isError).toBe(true);
+    expect(JSON.parse(gated.result.content[0].text).error).toContain("spending");
+    // Instructions carry the task rules.
+    expect(MCP_INSTRUCTIONS).toContain("acknowledge_task");
+    expect(MCP_INSTRUCTIONS).toContain("notify Ares");
   });
 });

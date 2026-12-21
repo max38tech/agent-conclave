@@ -1,4 +1,4 @@
-import type { ActivityEntry, AgentRecord, Category, Project, ResearchEntry } from "./types";
+import type { ActivityEntry, AgentRecord, Category, Project, ResearchEntry, Task } from "./types";
 
 export type InsertProjectResult = { ok: true } | { ok: false; existingId: string };
 export type ReplaceProjectResult =
@@ -7,6 +7,8 @@ export type ReplaceProjectResult =
   | { ok: false; reason: "duplicate"; existingId: string };
 export type InsertResearchResult = InsertProjectResult;
 export type ReplaceResearchResult = ReplaceProjectResult;
+export type InsertTaskResult = InsertProjectResult;
+export type ReplaceTaskResult = ReplaceProjectResult;
 
 /**
  * Persistence boundary. Production uses FirestoreStore (@google-cloud/firestore,
@@ -29,6 +31,11 @@ export interface Store {
   getResearch(id: string): Promise<ResearchEntry | null>;
   insertResearch(entry: ResearchEntry): Promise<InsertResearchResult>;
   replaceResearch(entry: ResearchEntry, expectedVersion: number): Promise<ReplaceResearchResult>;
+
+  listTasks(): Promise<Task[]>;
+  getTask(id: string): Promise<Task | null>;
+  insertTask(task: Task): Promise<InsertTaskResult>;
+  replaceTask(task: Task, expectedVersion: number): Promise<ReplaceTaskResult>;
 
   listAgents(): Promise<AgentRecord[]>;
   getAgent(id: string): Promise<AgentRecord | null>;

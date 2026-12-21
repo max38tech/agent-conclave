@@ -1,5 +1,6 @@
-import type { ActivityEntry, AgentRecord, Category, Project, ResearchEntry } from "./types";
-import type { InsertProjectResult, InsertResearchResult, ReplaceProjectResult, ReplaceResearchResult, Store } from "./store";
+import type { ActivityEntry, AgentRecord, Category, Project, ResearchEntry, Task } from "./types";
+import { TASK_TERMINAL_STATUSES } from "./types";
+import type { InsertProjectResult, InsertResearchResult, InsertTaskResult, ReplaceProjectResult, ReplaceResearchResult, ReplaceTaskResult, Store } from "./store";
 
 const clone = <T>(v: T): T => structuredClone(v);
 
@@ -9,6 +10,7 @@ export class MemoryStore implements Store {
   categories = new Map<string, Category>();
   projects = new Map<string, Project>();
   research = new Map<string, ResearchEntry>();
+  tasks = new Map<string, Task>();
   agents = new Map<string, AgentRecord>();
   activity: ActivityEntry[] = [];
 
@@ -77,6 +79,36 @@ export class MemoryStore implements Store {
     const dup = this.researchDuplicateOf(e);
     if (dup) return { ok: false, reason: "duplicate", existingId: dup.id };
     this.research.set(e.id, clone(e));
+    return { ok: true };
+  }
+  async listTasks() {
+    return [...this.tasks.values()].map(clone);
+  }
+  async getTask(id: string) {
+    const t = this.tasks.get(id);
+    return t ? clone(t) : null;
+  }
+  private taskDuplicateOf(t: Task): Task | undefined {
+    if ((TASK_TERMINAL_STATUSES as readonly string[]).includes(t.status)) return undefined;
+    return [...this.tasks.values()].find(
+      (x) => x.id !== t.id
+        && !(TASK_TERMINAL_STATUSES as readonly string[]).includes(x.status)
+        && x.uniqueKey === t.uniqueKey,
+    );
+  }
+  async insertTask(t: Task): Promise<InsertTaskResult> {
+    const dup = this.taskDuplicateOf(t);
+    if (dup) return { ok: false, existingId: dup.id };
+    this.tasks.set(t.id, clone(t));
+    return { ok: true };
+  }
+  async replaceTask(t: Task, expectedVersion: number): Promise<ReplaceTaskResult> {
+    const current = this.tasks.get(t.id);
+    if (!current) return { ok: false, reason: "notfound" };
+    if (current.version !== expectedVersion) return { ok: false, reason: "version" };
+    const dup = this.taskDuplicateOf(t);
+    if (dup) return { ok: false, reason: "duplicate", existingId: dup.id };
+    this.tasks.set(t.id, clone(t));
     return { ok: true };
   }
   async listAgents() {

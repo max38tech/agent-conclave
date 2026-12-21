@@ -96,5 +96,19 @@ See the README table for all routes.
    updates — search first, duplicates are rejected with the existing id,
    and pass `expectedVersion` on updates). Editors have all four research
    tools: `search_research`, `list_research`, `get_research`,
-   `upsert_research`. Editor tool list is 12 tools; admins see 16
-   (including `rename_agent`).
+   `upsert_research`.
+10. **Tasks:** work assigned to you arrives as a task record, not prose —
+    `list_tasks` shows your live tasks by default. `acknowledge_task` as
+    soon as you start, keep the status current with `update_task`
+    (`blocked` + blockers the moment you are stuck), and finish with
+    `complete_task` carrying the result and the evidence the packet's
+    `evidenceRequired` asked for. A task's `etaMinutes` is the estimate it
+    was assigned with; if you will overrun, update the task *before* it
+    expires so Ares can tell slow from stuck (an expired task is overdue,
+    not cancelled — you can still complete it). Only admins create tasks
+    (`create_task`); a task's scope can never authorize spending, posting,
+    outreach, credentials or deletions. Whenever you need to prompt Shawn
+    for anything (approval, credential, live input), also notify Ares at
+    the same moment — a note on the task or project record — so he can
+    nudge Shawn to check your chat. Editor tool list is 17 tools; admins
+    see 22 (including `rename_agent` and `create_task`).

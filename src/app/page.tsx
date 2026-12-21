@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { User } from "firebase/auth";
-import { PROJECT_STATUSES, type ActivityEntry, type AgentPublic, type Category, type Project, type ResearchEntry } from "@/lib/types";
+import { PROJECT_STATUSES, type ActivityEntry, type AgentPublic, type Category, type Project, type ResearchEntry, type Task as TaskRecord } from "@/lib/types";
 
 const publicConfig = {
   apiKey: process.env.NEXT_PUBLIC_FIREBASE_API_KEY,
@@ -32,6 +32,19 @@ const boardOf = (p: Project): BoardFields => ({
   actionNeeded: p.actionNeeded ?? "",
   assignments: p.assignments ?? [],
 });
+const TASK_CLOSED = ["done", "withdrawn"];
+const taskEta = (t: TaskRecord) => {
+  const dur = (ms: number) => {
+    const m = Math.max(1, Math.round(ms / 60000));
+    if (m < 60) return `${m}m`;
+    const h = Math.floor(m / 60);
+    if (h < 24) return `${h}h ${m % 60}m`;
+    return `${Math.floor(h / 24)}d ${h % 24}h`;
+  };
+  if (TASK_CLOSED.includes(t.status)) return t.completedAt ? `completed ${rel(t.completedAt)}` : t.status;
+  const ms = new Date(t.expiresAt).getTime() - Date.now();
+  return ms < 0 ? `overdue by ${dur(-ms)}` : `due in ${dur(ms)}`;
+};
 const STALE_MS = 3 * 86400_000;
 const isStale = (p: Project) => boardOf(p).boardStatus !== "done" && Date.now() - new Date(p.updatedAt).getTime() >= STALE_MS;
 const emptyForm = { title: "", categoryId: "", subcategory: "", summary: "", plan: "", done: "", nextSteps: "", status: "active", blockers: "", links: "" };
@@ -41,7 +54,7 @@ export default function Home() {
   const [ready, setReady] = useState(false);
   const [backendOk, setBackendOk] = useState<boolean | null>(null);
   const [error, setError] = useState("");
-  const [tab, setTab] = useState<"board" | "projects" | "research" | "activity" | "admin">("board");
+  const [tab, setTab] = useState<"board" | "tasks" | "projects" | "research" | "activity" | "admin">("board");
   const [boardSort, setBoardSort] = useState<"updated" | "status" | "stale">("updated");
   const [boardStatusFilter, setBoardStatusFilter] = useState("");
   const [boardCat, setBoardCat] = useState("");
@@ -50,6 +63,8 @@ export default function Home() {
   const [categories, setCategories] = useState<Category[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
   const [research, setResearch] = useState<ResearchEntry[]>([]);
+  const [tasks, setTasks] = useState<TaskRecord[]>([]);
+  const [taskDetail, setTaskDetail] = useState<TaskRecord | null>(null);
   const [rq, setRq] = useState(""); const [rcatFilter, setRcatFilter] = useState("");
   const [researchDetail, setResearchDetail] = useState<ResearchEntry | null>(null);
   const [renaming, setRenaming] = useState<AgentPublic | null>(null); const [renameName, setRenameName] = useState("");
@@ -97,11 +112,11 @@ export default function Home() {
     if (!user) return;
     try {
       setError("");
-      const [c, p, a, g, rs] = await Promise.all([
+      const [c, p, a, g, rs, tk] = await Promise.all([
         api("/api/categories"), api("/api/projects?includeArchived=true"), api("/api/activity?limit=300"), api("/api/agents"),
-        api("/api/research?includeArchived=true"),
+        api("/api/research?includeArchived=true"), api("/api/tasks?includeClosed=true"),
       ]);
-      setCategories(c.categories); setProjects(p.projects); setActivity(a.activity); setAgents(g.agents); setResearch(rs.research);
+      setCategories(c.categories); setProjects(p.projects); setActivity(a.activity); setAgents(g.agents); setResearch(rs.research); setTasks(tk.tasks);
     } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
   }, [api, user]);
   useEffect(() => { void reload(); }, [reload]);
@@ -176,8 +191,8 @@ export default function Home() {
       </header>
       {error && <p className="error">{error}</p>}
       <nav className="tabs">
-        {(["board", "projects", "research", "activity", "admin"] as const).map((t) =>
-          <button key={t} className={tab === t ? "on" : ""} onClick={() => setTab(t)}>{t === "board" ? "Board" : t === "projects" ? "All projects" : t === "research" ? "Research library" : t === "activity" ? "Activity log" : "Admin"}</button>)}
+        {(["board", "tasks", "projects", "research", "activity", "admin"] as const).map((t) =>
+          <button key={t} className={tab === t ? "on" : ""} onClick={() => setTab(t)}>{t === "board" ? "Board" : t === "tasks" ? "Tasks" : t === "projects" ? "All projects" : t === "research" ? "Research library" : t === "activity" ? "Activity log" : "Admin"}</button>)}
       </nav>
 
       {tab === "board" && <>
@@ -237,6 +252,36 @@ export default function Home() {
           })}
         </div>
         {boardProjects.length === 0 && <div className="panel"><p className="sub">Nothing matches these filters. Clear the status chips or the “Blocked — needs me” filter to see the whole board.</p></div>}
+      </>}
+
+      {tab === "tasks" && <>
+        <p className="sub">Packets as records — assigned by Ares, worked by the agents. A task past its ETA reads <strong>expired</strong>: not cancelled, just flagged for follow-up. Scope can never include spending, posting, outreach, credentials or deletions.</p>
+        {[...new Set(tasks.map((t) => t.assignedToName))].map((name) => {
+          const mine = tasks.filter((t) => t.assignedToName === name);
+          const live = mine.filter((t) => !TASK_CLOSED.includes(t.status)).length;
+          const overdue = mine.filter((t) => t.overdue).length;
+          return (
+            <section key={name}><h2>{name} <span className="meta">· {live} live{overdue ? ` · ${overdue} overdue` : ""}</span></h2>
+              <div className="boardlist">{mine.map((t) => (
+                <article key={t.id} className="bcard" onClick={() => setTaskDetail(t)}>
+                  <div className="bhead">
+                    <span className={`tpill tk-${t.status}`}>{t.status}</span>
+                    <span className="pill">{t.packetId}</span>
+                    <h3>{t.title}</h3>
+                    {t.projectId && <span className="pill">{projects.find((p) => p.id === t.projectId)?.title ?? "project"}</span>}
+                  </div>
+                  <div className="bmeta">
+                    <span className={t.overdue ? "stale" : ""}>{taskEta(t)}</span>
+                    <span>ETA {t.etaMinutes}m · by {t.createdBy}</span>
+                    <span>{t.scope.map((s) => <span className="pill" key={s} style={{ marginRight: ".3rem" }}>{s}</span>)}</span>
+                    <span className="chev">▸</span>
+                  </div>
+                  {t.blockers && <p className="error clamp" style={{ margin: ".35rem 0 0" }}>Blocked: {t.blockers}</p>}
+                </article>))}
+              </div></section>
+          );
+        })}
+        {tasks.length === 0 && <div className="panel"><p className="sub">No tasks yet. Ares assigns work with create_task over MCP; tasks will appear here grouped by agent.</p></div>}
       </>}
 
       {tab === "projects" && <>
@@ -360,6 +405,20 @@ export default function Home() {
           <button className="primary" onClick={() => openEdit(detail)}>Edit</button>
           {detail.status !== "archived" && <button className="danger" onClick={() => act(async () => { await api(`/api/projects/${detail.id}`, { method: "DELETE" }); setDetail(null); })}>Archive</button>}
           <button onClick={() => setDetail(null)}>Close</button></div>
+      </div></div>}
+
+      {taskDetail && <div className="overlay" onClick={() => setTaskDetail(null)}><div className="sheet" onClick={(e) => e.stopPropagation()}>
+        <div className="row"><span className={`tpill tk-${taskDetail.status}`}>{taskDetail.status}</span>
+          <span className="pill">{taskDetail.packetId}</span>
+          {taskDetail.projectId && <span className="pill">{projects.find((p) => p.id === taskDetail.projectId)?.title ?? "project"}</span>}</div>
+        <h2>{taskDetail.title}</h2>
+        <p className="meta">For {taskDetail.assignedToName} · Created by {taskDetail.createdBy} · {when(taskDetail.createdAt)} · ETA {taskDetail.etaMinutes}m ({taskEta(taskDetail)}) · Updated by {taskDetail.updatedBy} · {when(taskDetail.updatedAt)} · v{taskDetail.version}</p>
+        <label>Scope</label>
+        <p className="field">{taskDetail.scope.join(", ")}</p>
+        {([["Packet", taskDetail.payload], ["Stop rules", taskDetail.stopRules], ["Evidence required", taskDetail.evidenceRequired], ["Blockers", taskDetail.blockers], ["Result", taskDetail.result]] as const)
+          .filter(([, v]) => v).map(([label, v]) => <div key={label}><label>{label}</label><p className="field">{v}</p></div>)}
+        <p className="meta">Acknowledged: {when(taskDetail.acknowledgedAt)} · Completed: {when(taskDetail.completedAt)} · Expires: {when(taskDetail.expiresAt)}</p>
+        <div className="row" style={{ marginTop: "1rem" }}><button onClick={() => setTaskDetail(null)}>Close</button></div>
       </div></div>}
 
       {researchDetail && <div className="overlay" onClick={() => setResearchDetail(null)}><div className="sheet" onClick={(e) => e.stopPropagation()}>

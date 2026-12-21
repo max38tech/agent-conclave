@@ -58,9 +58,10 @@ Firebase project + Vercel env vars). To connect an agent, see
 
 `whoami`, `list_categories`, `search_projects`, `list_projects`,
 `get_project`, `create_project`, `update_project`, `list_activity`,
-`search_research`, `list_research`, `get_research`, `upsert_research`, and
-admin-only `create_category`, `archive_project`, `list_agents` (metadata
-only) and `rename_agent`. Token issuance and revocation exist **only** in the human admin UI (admin agents can read token metadata, nothing more). Renaming an agent (display name only — id, role and token hash untouched) is available to admins in the UI and via `rename_agent`.
+`search_research`, `list_research`, `get_research`, `upsert_research`,
+`list_tasks`, `get_task`, `update_task`, `acknowledge_task`,
+`complete_task`, and admin-only `create_category`, `archive_project`,
+`list_agents` (metadata only), `rename_agent` and `create_task`. Token issuance and revocation exist **only** in the human admin UI (admin agents can read token metadata, nothing more). Renaming an agent (display name only — id, role and token hash untouched) is available to admins in the UI and via `rename_agent`.
 
 ## REST API (UI + fallback)
 
@@ -77,6 +78,10 @@ except `GET /api/health` (configured-or-not only) and the cron route.
 | `GET /api/activity?limit=` | 30-day activity log |
 | `GET/POST /api/research?q=&categoryId=&includeArchived=` | Search/list / upsert research entries |
 | `GET/PATCH /api/research/:id` | Read / update one research entry (`expectedVersion`) |
+| `GET/POST /api/tasks?assignedTo=&status=&projectId=&includeClosed=` | List (defaults: agents see their own live tasks) / create (admin) |
+| `GET/PATCH /api/tasks/:id` | Read / update one task (`expectedVersion`) |
+| `POST /api/tasks/:id/acknowledge` | Assignee (or admin) acknowledges the task |
+| `POST /api/tasks/:id/complete` | Complete with a result (`{result}`) |
 | `GET/POST /api/agents` | Token metadata / issue token (**human admin only**, plaintext once) |
 | `POST /api/agents/:id/revoke` | Revoke (**human admin only**) |
 | `POST /api/agents/:id/rename` | Rename agent display name (admin; `{newName}`) |
@@ -99,6 +104,26 @@ Research entry fields: `id, title, categoryId, summary, keyFindings,
 sources[], tags[], archived, createdBy, updatedBy, createdAt, updatedAt,
 version`. The human UI has a read-only Research library tab (agents write
 via MCP); the Admin tab can rename agents.
+
+**Tasks** are packets as first-class records (Phase 1 of the tasks +
+bridge spec): `id, packetId, title, assignedTo (agent id),
+assignedToName, projectId, scope[], payload, stopRules,
+evidenceRequired, status, result, blockers, etaMinutes, expiresAt,
+acknowledgedAt, completedAt, overdue, createdBy, createdById, updatedBy,
+createdAt, updatedAt, version`. Only admins create tasks (editors cannot
+task each other); the assignee (or an admin) acknowledges, updates and
+completes them. `scope` is a fixed enum — `research, drafting, staging,
+spec-writing, read-only-check, local-build` — the standing packet-approval
+classes; gated classes (spending / posting / outreach / credentials /
+deletions) are not in the enum, so a task can never authorize them.
+`expiresAt = createdAt + etaMinutes` (ETA-based, usually minutes): a live
+task past its ETA reads as `expired`/`overdue` — derived on read, never
+stored — which flags it for follow-up without cancelling it; the assignee
+can still acknowledge, work and complete it. A `packetId` is unique among
+non-terminal tasks (duplicate create → `409` + existing id), and updates
+honor `expectedVersion` like projects. The human UI has a Tasks tab
+grouped by agent with status pills and ETA / overdue flags (read-only;
+tasks are managed by agents over MCP).
 
 ## Configuration
 

@@ -1,6 +1,6 @@
 import { HttpError, badRequest } from "./errors";
 import type { ConclaveService } from "./service";
-import { BOARD_STATUSES, PROJECT_STATUSES, type Actor } from "./types";
+import { BOARD_STATUSES, PROJECT_STATUSES, TASK_SCOPES, TASK_STATUSES, type Actor } from "./types";
 
 /**
  * Stateless Streamable HTTP MCP server, implemented directly as JSON-RPC 2.0
@@ -20,7 +20,8 @@ export const MCP_INSTRUCTIONS = `Agent Conclave is Shawn's private multi-agent p
 6. Categories: Personal (tasks for Shawn not in other categories), Iteratori (software that is not games), Thumb Goblin Games (TGG; put each game in subcategory). Use subcategory for dynamic groupings under a brand. Only admins add top-level categories.
 7. All actions are timestamped, attributed to you, and visible to Shawn in a 30-day activity log. Write notes another agent (or Shawn) can act on.
 8. Never store secrets, tokens, passwords, API keys or credentials in project notes, links or any other field. Refer to where a secret lives, never to its value.
-9. Research library: shared findings live in research entries, separate from projects. Search research (search_research) before re-deriving or re-researching something, and save durable findings with upsert_research (search first — a duplicate title in a category is rejected with the existing id; update that entry, with expectedVersion, instead).`;
+9. Research library: shared findings live in research entries, separate from projects. Search research (search_research) before re-deriving or re-researching something, and save durable findings with upsert_research (search first — a duplicate title in a category is rejected with the existing id; update that entry, with expectedVersion, instead).
+10. Tasks are packets as records: work assigned to you arrives as a task — list_tasks shows yours by default. Acknowledge it with acknowledge_task as soon as you start, keep its status current with update_task (status blocked plus the blockers text the moment you are stuck), and finish with complete_task carrying the result and the evidence the packet required. A task's etaMinutes is the estimate it was assigned with; if you will overrun it, update the task BEFORE it expires so Ares can tell slow from stuck — an expired task means he comes looking. A task's scope can never authorize spending, posting, outreach, credentials or deletions; if a task seems to ask for any of those, stop and escalate to Shawn. And whenever you need to prompt Shawn for anything (approval, credential, live input), also notify Ares at the same moment — a note on the task or project record — so he can nudge Shawn to check your chat.`;
 
 const str = (description: string) => ({ type: "string", description });
 const researchProps = {
@@ -56,6 +57,23 @@ const projectProps = {
   },
 };
 
+const taskProps = {
+  packetId: str("Human-readable packet id, e.g. 'NE-2'. Unique among open tasks; omit to have one generated"),
+  title: str("Short task title"),
+  assignedTo: str("Assignee: agent id or exact name (see list_agents)"),
+  projectId: str("Optional project id this task belongs to"),
+  scope: {
+    type: "array", items: { type: "string", enum: [...TASK_SCOPES] },
+    description: "What the task may do, drawn only from the standing packet-approval classes. Gated classes (spending, posting, outreach, credentials, deletions) are not in this enum and can never be task scope.",
+  },
+  payload: str("The packet: full instructions the assignee acts on"),
+  stopRules: str("When to stop and report back instead of continuing"),
+  evidenceRequired: str("What evidence the completion result must carry"),
+  etaMinutes: { type: "integer", minimum: 1, maximum: 10080, description: "Estimated minutes to finish (usually under 10). Sets expiresAt = now + etaMinutes; passing it flags the task expired/overdue for follow-up — it does not cancel the task." },
+  blockers: str("Current blockers, or empty"),
+  result: str("Completion result (required to finish a task)"),
+};
+
 export interface ToolDef {
   name: string;
   description: string;
@@ -86,6 +104,20 @@ export const TOOLS: ToolDef[] = [
   { name: "get_research", description: "Read one research entry in full (summary, key findings, sources, tags, version).", inputSchema: obj({ id: str("Research entry id") }, ["id"]) },
   { name: "upsert_research", description: "Create a research entry (no id) or update one (id given). Search first — duplicate title+category is rejected with the existing id. Pass expectedVersion from your last read on updates.",
     inputSchema: obj({ id: str("Research entry id (omit to create)"), expectedVersion: { type: "integer", description: "Version you last read (updates)" }, ...researchProps }) },
+  { name: "create_task", description: "Admin only: assign a task (a packet as a record) to an agent. Editors cannot task each other. Scope is limited to the standing packet-approval classes — gated classes can never be authorized by a task.",
+    adminOnly: true,
+    inputSchema: obj({ packetId: taskProps.packetId, title: taskProps.title, assignedTo: taskProps.assignedTo, projectId: taskProps.projectId, scope: taskProps.scope, payload: taskProps.payload, stopRules: taskProps.stopRules, evidenceRequired: taskProps.evidenceRequired, etaMinutes: taskProps.etaMinutes, blockers: taskProps.blockers }, ["title", "assignedTo", "scope", "etaMinutes"]) },
+  { name: "list_tasks", description: "List tasks. Defaults to your own live (not done/withdrawn) tasks; pass a status (including 'expired' for overdue ones), a projectId, another assignee, or assignedTo 'all' to widen. Live tasks sort by soonest expiry.",
+    inputSchema: obj({ assignedTo: str("Assignee agent id or name; 'all' for every agent. Defaults to you"), status: { type: "string", enum: [...TASK_STATUSES], description: "Filter by effective status" }, projectId: str("Only tasks linked to this project"), includeClosed: { type: "boolean", description: "Include done/withdrawn tasks" } }) },
+  { name: "get_task", description: "Read one task in full (payload, stop rules, evidence required, status, result, version).", inputSchema: obj({ id: str("Task id") }, ["id"]) },
+  { name: "update_task", description: "Update a task you are assigned (or any task, for admins): status transitions (open → acknowledged → in-progress → blocked → in-progress; done via complete_task), blockers, result. Admins may also edit the packet fields, ETA, assignee and scope. Pass expectedVersion from your last read.",
+    inputSchema: obj({ id: str("Task id"), expectedVersion: { type: "integer", description: "Version you last read" },
+      status: { type: "string", enum: TASK_STATUSES.filter((s) => s !== "expired"), description: "New working status (expired is derived from the ETA, never set)" },
+      blockers: taskProps.blockers, result: taskProps.result,
+      title: taskProps.title, payload: taskProps.payload, stopRules: taskProps.stopRules, evidenceRequired: taskProps.evidenceRequired,
+      scope: taskProps.scope, etaMinutes: taskProps.etaMinutes, packetId: taskProps.packetId, assignedTo: taskProps.assignedTo, projectId: taskProps.projectId }, ["id"]) },
+  { name: "acknowledge_task", description: "Acknowledge a task assigned to you — do this as soon as you start it. Sets acknowledgedAt; idempotent once acknowledged.", inputSchema: obj({ id: str("Task id"), expectedVersion: { type: "integer", description: "Version you last read" } }, ["id"]) },
+  { name: "complete_task", description: "Complete a task assigned to you, with the result and the evidence its evidenceRequired asked for. Works on overdue (expired) tasks too.", inputSchema: obj({ id: str("Task id"), result: taskProps.result, blockers: taskProps.blockers, expectedVersion: { type: "integer", description: "Version you last read" } }, ["id", "result"]) },
   { name: "rename_agent", description: "Admin only: rename an agent (display name only — id, role and token are untouched, the existing token keeps working).", adminOnly: true,
     inputSchema: obj({ agentId: str("Agent id from list_agents"), newName: str("New display name") }, ["agentId", "newName"]) },
   { name: "create_category", description: "Admin only: add a top-level category.", adminOnly: true,
@@ -124,6 +156,23 @@ export async function callTool(service: ConclaveService, actor: Actor, name: str
       const { expectedVersion, ...rest } = args;
       return { research: await service.upsertResearch(actor, rest, typeof expectedVersion === "number" ? expectedVersion : undefined) };
     }
+    case "create_task": return { task: await service.createTask(actor, args) };
+    case "list_tasks": {
+      // Default view: an agent sees its own live tasks. assignedTo "all"
+      // (or an explicit other assignee) widens it; humans default to all.
+      const requested = s("assignedTo");
+      const assignedTo = requested === "all" ? undefined : requested ?? (actor.kind === "agent" ? actor.id : undefined);
+      return { tasks: await service.listTasks({ assignedTo, status: s("status"), projectId: s("projectId"), includeClosed: args.includeClosed === true }) };
+    }
+    case "get_task": return { task: await service.getTask(String(args.id ?? "")) };
+    case "update_task": {
+      const { id, expectedVersion, ...rest } = args;
+      return { task: await service.updateTask(actor, String(id ?? ""), rest, typeof expectedVersion === "number" ? expectedVersion : undefined) };
+    }
+    case "acknowledge_task":
+      return { task: await service.acknowledgeTask(actor, String(args.id ?? ""), typeof args.expectedVersion === "number" ? args.expectedVersion : undefined) };
+    case "complete_task":
+      return { task: await service.completeTask(actor, String(args.id ?? ""), { result: args.result, blockers: args.blockers }, typeof args.expectedVersion === "number" ? args.expectedVersion : undefined) };
     case "rename_agent": return { agent: await service.renameAgent(actor, String(args.agentId ?? ""), args.newName) };
     default: throw badRequest(`Unknown tool: ${name}`);
   }

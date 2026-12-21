@@ -5,8 +5,12 @@ import { generateAgentToken, hashToken } from "./tokens";
 import {
   BOARD_STATUSES,
   PROJECT_STATUSES,
+  TASK_SCOPES,
+  TASK_STATUSES,
+  TASK_TERMINAL_STATUSES,
   type Actor,
   type AgentPublic,
+  type AgentRecord,
   type BoardStatus,
   type Category,
   type Project,
@@ -16,6 +20,10 @@ import {
   type ResearchEntry,
   type ResearchInput,
   type Role,
+  type Task,
+  type TaskInput,
+  type TaskScope,
+  type TaskStatus,
 } from "./types";
 
 export const ACTIVITY_RETENTION_DAYS = 30;
@@ -141,12 +149,56 @@ export function slugify(name: string): string {
   return normalize(name).replace(/\s+/g, "-").slice(0, 64);
 }
 
+const GATED_SCOPE_NOTE =
+  "Gated classes (spending, posting, outreach, credentials, deletions) are never valid task scope — a task can never authorize them.";
+function taskScopes(value: unknown): TaskScope[] {
+  if (!Array.isArray(value) || value.length === 0) {
+    throw badRequest(`scope is required: a non-empty array drawn from: ${TASK_SCOPES.join(", ")}. ${GATED_SCOPE_NOTE}`);
+  }
+  if (value.length > TASK_SCOPES.length) throw badRequest("scope has too many entries");
+  const out: TaskScope[] = [];
+  for (const v of value) {
+    if (typeof v !== "string" || !(TASK_SCOPES as readonly string[]).includes(v)) {
+      throw badRequest(`Invalid scope '${String(v).slice(0, 40)}'. Valid scopes: ${TASK_SCOPES.join(", ")}. ${GATED_SCOPE_NOTE}`);
+    }
+    if (!out.includes(v as TaskScope)) out.push(v as TaskScope);
+  }
+  return out;
+}
+function etaMinutesValue(value: unknown): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > 10080) {
+    throw badRequest("etaMinutes is required: an integer estimate of the minutes the task should take, 1 to 10080 (most tasks are under 10)");
+  }
+  return value;
+}
+/** Allowed stored-status transitions. "expired" is derived, never a target;
+ *  "done" additionally requires a result (enforced in update/complete). */
+export const TASK_TRANSITIONS: Record<string, readonly TaskStatus[]> = {
+  open: ["acknowledged", "in-progress", "blocked", "withdrawn"],
+  acknowledged: ["in-progress", "blocked", "withdrawn"],
+  "in-progress": ["blocked", "done", "withdrawn"],
+  blocked: ["in-progress", "acknowledged", "withdrawn"],
+  done: [],
+  withdrawn: [],
+};
+export const taskUniqueKeyFor = (packetId: string) => `task|${normalize(packetId)}`;
+
 export interface ProjectQuery {
   q?: string;
   categoryId?: string;
   subcategory?: string;
   status?: string;
   includeArchived?: boolean;
+}
+
+export interface TaskQuery {
+  /** Agent id or name. */
+  assignedTo?: string;
+  /** Effective status, including the derived "expired". */
+  status?: string;
+  projectId?: string;
+  /** Include done/withdrawn tasks (default: live tasks only). */
+  includeClosed?: boolean;
 }
 
 export class ConclaveService {
@@ -174,7 +226,7 @@ export class ConclaveService {
     await pending;
   }
 
-  private async log(actor: Actor, action: string, entityType: "project" | "category" | "agent" | "research",
+  private async log(actor: Actor, action: string, entityType: "project" | "category" | "agent" | "research" | "task",
     entityId: string, summary: string, changedFields: string[] = []) {
     const at = this.now();
     await this.store.addActivity({
@@ -422,6 +474,244 @@ export class ConclaveService {
     await this.log(actor, "research.update", "research", id,
       `${actor.name} updated research "${next.title}" (${changed.join(", ")})`, changed);
     return next;
+  }
+
+  // ---- tasks (first-class packets) ---------------------------------------
+  /** Present a stored task: derive `overdue` and the effective status. A
+   *  non-terminal task past expiresAt reads as "expired" — but expiry never
+   *  changes the stored working status, so the assignee can still
+   *  acknowledge / work / complete it. */
+  private presentTask(t: Task): Task {
+    const terminal = (TASK_TERMINAL_STATUSES as readonly string[]).includes(t.status);
+    const overdue = !terminal && this.iso() > t.expiresAt;
+    return { ...t, overdue, status: overdue ? "expired" : t.status };
+  }
+  private async rawTask(id: string): Promise<Task> {
+    const t = await this.store.getTask(id);
+    if (!t) throw notFound(`Task ${id} not found`);
+    return t;
+  }
+  private async resolveAssignee(value: unknown): Promise<AgentRecord> {
+    const raw = str(value, "assignedTo", 120);
+    if (!raw) throw badRequest("assignedTo is required (an agent id or name — see list_agents)");
+    const agents = await this.store.listAgents();
+    const agent = agents.find((a) => a.id === raw) ?? agents.find((a) => normalize(a.name) === normalize(raw));
+    if (!agent) throw badRequest(`Unknown assignee '${raw}'. Use an agent id or exact name from list_agents.`);
+    if (agent.revokedAt) throw badRequest(`Agent '${agent.name}' has been revoked and cannot be assigned tasks.`);
+    return agent;
+  }
+  private async requireProjectLink(projectId: string) {
+    if (!projectId) return;
+    if (!(await this.store.getProject(projectId))) {
+      throw badRequest(`Unknown projectId '${projectId}'. Link a real project id, or omit projectId.`);
+    }
+  }
+  private requireTaskEditor(actor: Actor, task: Task) {
+    if (actor.role !== "admin" && actor.id !== task.assignedTo) {
+      throw forbidden("Only the task's assignee or an admin can change this task");
+    }
+  }
+  private async replaceTaskOrThrow(actor: Actor, current: Task, next: Task, action: string, summary: string, changed: string[]) {
+    const result = await this.store.replaceTask(next, current.version);
+    if (!result.ok) {
+      if (result.reason === "duplicate") {
+        throw conflict(`Packet ${next.packetId} is already open on another task. Update that task instead of duplicating.`, { existingId: result.existingId });
+      }
+      if (result.reason === "notfound") throw notFound(`Task ${current.id} not found`);
+      throw conflict("Version conflict: the task changed underneath you. Re-read it and retry.");
+    }
+    await this.log(actor, action, "task", current.id, summary, changed);
+    return this.presentTask(next);
+  }
+
+  /** Admin only (Ares / Shawn): editors cannot task each other. createdBy
+   *  comes from the authenticated actor, never from arguments. */
+  async createTask(actor: Actor, input: TaskInput): Promise<Task> {
+    this.requireAdmin(actor);
+    const title = str(input.title, "title", 300);
+    if (!title) throw badRequest("title is required");
+    const assignee = await this.resolveAssignee(input.assignedTo);
+    const projectId = str(input.projectId, "projectId", 64);
+    await this.requireProjectLink(projectId);
+    const eta = etaMinutesValue(input.etaMinutes);
+    const at = this.iso();
+    const packetId = str(input.packetId, "packetId", 40) || `T-${randomUUID().slice(0, 8).toUpperCase()}`;
+    const task: Task = {
+      id: randomUUID(), packetId, title,
+      assignedTo: assignee.id, assignedToName: assignee.name, projectId,
+      scope: taskScopes(input.scope),
+      payload: str(input.payload ?? input.instructions, "payload"),
+      stopRules: str(input.stopRules, "stopRules"),
+      evidenceRequired: str(input.evidenceRequired, "evidenceRequired"),
+      status: "open",
+      result: "", blockers: str(input.blockers, "blockers"),
+      etaMinutes: eta,
+      expiresAt: new Date(new Date(at).getTime() + eta * 60000).toISOString(),
+      acknowledgedAt: null, completedAt: null, overdue: false,
+      uniqueKey: taskUniqueKeyFor(packetId),
+      createdBy: actor.name, createdById: actor.id, updatedBy: actor.name,
+      createdAt: at, updatedAt: at, version: 1,
+    };
+    const result = await this.store.insertTask(task);
+    if (!result.ok) {
+      throw conflict(
+        `Packet ${packetId} is already open (assigned and unfinished). Update that task instead of duplicating it.`,
+        { existingId: result.existingId },
+      );
+    }
+    await this.log(actor, "task.create", "task", task.id,
+      `${actor.name} created task ${packetId} "${title}" for ${assignee.name} (ETA ${eta}m)`,
+      ["packetId", "title", "assignedTo", "projectId", "scope", "payload", "stopRules", "evidenceRequired", "etaMinutes"]);
+    return this.presentTask(task);
+  }
+
+  async getTask(id: string): Promise<Task> {
+    return this.presentTask(await this.rawTask(id));
+  }
+
+  async listTasks(query: TaskQuery = {}): Promise<Task[]> {
+    let tasks = (await this.store.listTasks()).map((t) => this.presentTask(t));
+    if (query.assignedTo) {
+      const want = normalize(query.assignedTo);
+      tasks = tasks.filter((t) => t.assignedTo === query.assignedTo || normalize(t.assignedToName) === want);
+    }
+    if (query.projectId) tasks = tasks.filter((t) => t.projectId === query.projectId);
+    if (query.status) {
+      if (!(TASK_STATUSES as readonly string[]).includes(query.status)) {
+        throw badRequest(`status must be one of: ${TASK_STATUSES.join(", ")}`);
+      }
+      tasks = tasks.filter((t) => t.status === query.status);
+    } else if (!query.includeClosed) {
+      tasks = tasks.filter((t) => !(TASK_TERMINAL_STATUSES as readonly string[]).includes(t.status));
+    }
+    // Live tasks first, soonest expiry first (the overdue ones float to the
+    // top); closed tasks after, most recently updated first.
+    const live = tasks.filter((t) => !(TASK_TERMINAL_STATUSES as readonly string[]).includes(t.status))
+      .sort((a, b) => a.expiresAt.localeCompare(b.expiresAt));
+    const closed = tasks.filter((t) => (TASK_TERMINAL_STATUSES as readonly string[]).includes(t.status))
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    return [...live, ...closed];
+  }
+
+  async updateTask(actor: Actor, id: string, input: TaskInput, expectedVersion?: number): Promise<Task> {
+    const current = await this.rawTask(id);
+    if (expectedVersion !== undefined && expectedVersion !== current.version) {
+      throw conflict(`Version conflict: task is at version ${current.version}, you expected ${expectedVersion}. Re-read it and retry.`,
+        { currentVersion: current.version });
+    }
+    this.requireTaskEditor(actor, current);
+    if ((TASK_TERMINAL_STATUSES as readonly string[]).includes(current.status)) {
+      throw badRequest(`Task ${current.packetId} is ${current.status} and can no longer be updated.`);
+    }
+    const isAdmin = actor.role === "admin";
+    const ADMIN_FIELDS = ["packetId", "title", "assignedTo", "projectId", "scope", "payload", "stopRules", "evidenceRequired", "etaMinutes", "status", "blockers", "result"] as const;
+    const ASSIGNEE_FIELDS = ["status", "blockers", "result"] as const;
+    const allowed: readonly string[] = isAdmin ? ADMIN_FIELDS : ASSIGNEE_FIELDS;
+    const next: Task = { ...current };
+    const changed: string[] = [];
+    for (const field of ADMIN_FIELDS) {
+      if (!(field in input) || input[field] === undefined) continue;
+      if (!allowed.includes(field)) {
+        throw forbidden(`Only an admin can change a task's ${field}; the assignee can change: ${ASSIGNEE_FIELDS.join(", ")}`);
+      }
+      let value: unknown;
+      if (field === "scope") value = taskScopes(input.scope);
+      else if (field === "etaMinutes") value = etaMinutesValue(input.etaMinutes);
+      else if (field === "assignedTo") {
+        const agent = await this.resolveAssignee(input.assignedTo);
+        value = agent.id;
+        if (agent.id !== current.assignedTo && agent.name !== current.assignedToName) {
+          (next as unknown as Record<string, unknown>)["assignedToName"] = agent.name;
+          changed.push("assignedToName");
+        }
+      } else if (field === "projectId") {
+        value = str(input.projectId, "projectId", 64);
+        await this.requireProjectLink(value as string);
+      } else if (field === "status") {
+        const target = str(input.status, "status", 40) as TaskStatus;
+        if (!(TASK_STATUSES as readonly string[]).includes(target) || target === "expired") {
+          throw badRequest(`status must be one of: ${TASK_STATUSES.filter((s) => s !== "expired").join(", ")} (expired is derived from the ETA, never set)`);
+        }
+        if (target !== current.status && !(TASK_TRANSITIONS[current.status] ?? []).includes(target)) {
+          throw badRequest(`Cannot move a task from ${current.status} to ${target}. Allowed: ${(TASK_TRANSITIONS[current.status] ?? []).join(", ") || "none — the task is closed"}.`);
+        }
+        if (target === "done") {
+          const resultText = typeof input.result === "string" ? input.result.trim() : current.result;
+          if (!resultText) throw badRequest("Completing a task requires a result. Use complete_task with the result (and the evidence the packet asked for).");
+          next.completedAt = this.iso();
+          changed.push("completedAt");
+        }
+        value = target;
+      } else {
+        value = str(input[field], field, field === "title" ? 300 : field === "packetId" ? 40 : 20000);
+      }
+      if (JSON.stringify(value) !== JSON.stringify(current[field])) {
+        (next as unknown as Record<string, unknown>)[field] = value;
+        changed.push(field);
+      }
+    }
+    if (!next.title) throw badRequest("title cannot be empty");
+    if (!next.packetId) throw badRequest("packetId cannot be empty");
+    if (changed.length === 0) return this.presentTask(current);
+    if (changed.includes("etaMinutes")) {
+      next.expiresAt = new Date(new Date(next.createdAt).getTime() + next.etaMinutes * 60000).toISOString();
+      changed.push("expiresAt");
+    }
+    next.uniqueKey = taskUniqueKeyFor(next.packetId);
+    next.updatedBy = actor.name;
+    next.updatedAt = this.iso();
+    next.version = current.version + 1;
+    return this.replaceTaskOrThrow(actor, current, next, "task.update",
+      `${actor.name} updated task ${next.packetId} "${next.title}" (${changed.join(", ")})`, changed);
+  }
+
+  /** Assignee (or admin) acknowledges receipt. Idempotent once acknowledged:
+   *  calling it on a task already past open returns the task unchanged. */
+  async acknowledgeTask(actor: Actor, id: string, expectedVersion?: number): Promise<Task> {
+    const current = await this.rawTask(id);
+    if (expectedVersion !== undefined && expectedVersion !== current.version) {
+      throw conflict(`Version conflict: task is at version ${current.version}, you expected ${expectedVersion}. Re-read it and retry.`,
+        { currentVersion: current.version });
+    }
+    this.requireTaskEditor(actor, current);
+    if ((TASK_TERMINAL_STATUSES as readonly string[]).includes(current.status)) {
+      throw badRequest(`Task ${current.packetId} is ${current.status} and can no longer be acknowledged.`);
+    }
+    if (current.status !== "open") return this.presentTask(current);
+    const at = this.iso();
+    const next: Task = {
+      ...current, status: "acknowledged", acknowledgedAt: at,
+      updatedBy: actor.name, updatedAt: at, version: current.version + 1,
+    };
+    return this.replaceTaskOrThrow(actor, current, next, "task.acknowledge",
+      `${actor.name} acknowledged task ${current.packetId} "${current.title}"`, ["status", "acknowledgedAt"]);
+  }
+
+  /** Assignee (or admin) completes the task. A result is required — "done"
+   *  still means the live result was checked with the evidence the packet
+   *  asked for (evidenceRequired). Works on overdue tasks too. */
+  async completeTask(actor: Actor, id: string, input: { result?: unknown; blockers?: unknown }, expectedVersion?: number): Promise<Task> {
+    const current = await this.rawTask(id);
+    if (expectedVersion !== undefined && expectedVersion !== current.version) {
+      throw conflict(`Version conflict: task is at version ${current.version}, you expected ${expectedVersion}. Re-read it and retry.`,
+        { currentVersion: current.version });
+    }
+    this.requireTaskEditor(actor, current);
+    if ((TASK_TERMINAL_STATUSES as readonly string[]).includes(current.status)) {
+      throw badRequest(`Task ${current.packetId} is already ${current.status}.`);
+    }
+    const result = str(input.result, "result") || current.result;
+    if (!result) throw badRequest("complete_task requires a result: what was done and the evidence for it (see the task's evidenceRequired).");
+    const at = this.iso();
+    const changed = ["status", "result", "completedAt"];
+    const next: Task = {
+      ...current, status: "done", result,
+      blockers: input.blockers !== undefined ? str(input.blockers, "blockers") : current.blockers,
+      completedAt: at, updatedBy: actor.name, updatedAt: at, version: current.version + 1,
+    };
+    if (next.blockers !== current.blockers) changed.push("blockers");
+    return this.replaceTaskOrThrow(actor, current, next, "task.complete",
+      `${actor.name} completed task ${current.packetId} "${current.title}"`, changed);
   }
 
   // ---- agents / tokens (admin UI only for issuance) ---------------------

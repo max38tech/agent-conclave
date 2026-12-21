@@ -58,4 +58,14 @@ code.token{display:block;word-break:break-all;background:#0a0c11;border:1px soli
 .actionbox.blocked{background:rgba(224,122,107,.13);border:1px solid #57332d}
 .actionbox.hold{background:var(--panel2);border:1px solid var(--line)}
 .assign{margin:.15rem 0}
+/* Tasks tab: status pills per task status — blue open/ack, yellow in-progress,
+   red blocked/expired, green done, gray withdrawn. */
+.tpill{display:inline-block;font-size:.72rem;font-weight:700;letter-spacing:.06em;text-transform:uppercase;border:1px solid var(--line);border-radius:999px;padding:.12rem .6rem;color:var(--muted)}
+.tpill.tk-open{color:#0d1520;background:var(--blue);border-color:var(--blue)}
+.tpill.tk-acknowledged{color:var(--blue);border-color:var(--blue)}
+.tpill.tk-in-progress{color:#141005;background:var(--yellow);border-color:var(--yellow)}
+.tpill.tk-blocked{color:#200d08;background:var(--red);border-color:var(--red)}
+.tpill.tk-expired{color:#fff;background:#a83a2c;border-color:#a83a2c}
+.tpill.tk-done{color:#0d1a10;background:var(--green);border-color:var(--green)}
+.tpill.tk-withdrawn{color:#10131b;background:var(--hold);border-color:var(--hold)}
 @media(max-width:720px){.filters{grid-template-columns:1fr 1fr}.shell{padding:1rem .7rem 3rem}td,th{padding:.4rem .2rem}.bhead h3{min-width:100px}}

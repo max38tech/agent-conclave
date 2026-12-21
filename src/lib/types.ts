@@ -61,6 +61,60 @@ export interface Project {
   version: number;
 }
 
+/** Task scopes — the exact classes in Shawn's standing packet approval.
+ *  Gated classes (spending / posting / outreach / credentials / deletions)
+ *  are deliberately NOT in this enum, so a task record can never authorize
+ *  them, even by accident. Anything outside the enum is rejected at create. */
+export const TASK_SCOPES = ["research", "drafting", "staging", "spec-writing", "read-only-check", "local-build"] as const;
+export type TaskScope = (typeof TASK_SCOPES)[number];
+
+/** Working statuses are stored. "expired" is never stored: it is derived on
+ *  read when a non-terminal task passes its expiresAt (ETA) — expiry does
+ *  not kill the task, it flags it overdue for Ares's follow-up diagnosis,
+ *  and the assignee can still acknowledge / work / complete it. */
+export const TASK_STATUSES = ["open", "acknowledged", "in-progress", "blocked", "done", "expired", "withdrawn"] as const;
+export type TaskStatus = (typeof TASK_STATUSES)[number];
+export const TASK_TERMINAL_STATUSES = ["done", "withdrawn"] as const;
+
+export interface Task {
+  id: string;
+  /** Human-readable packet id, e.g. "NE-2". Unique among non-terminal tasks. */
+  packetId: string;
+  title: string;
+  /** Agent id the task is addressed to (resolved from the token registry). */
+  assignedTo: string;
+  /** Display-name snapshot of the assignee at creation / reassignment. */
+  assignedToName: string;
+  /** Optional link to a project record; "" when unlinked. */
+  projectId: string;
+  scope: TaskScope[];
+  /** The packet itself: full instructions for the assignee. */
+  payload: string;
+  stopRules: string;
+  evidenceRequired: string;
+  /** Stored working status (never "expired" — see TASK_STATUSES note). On
+   *  reads the service presents the effective status and `overdue`. */
+  status: TaskStatus;
+  result: string;
+  blockers: string;
+  /** Estimated minutes to finish, set at assignment (usually < 10). */
+  etaMinutes: number;
+  /** createdAt + etaMinutes. Passing it makes a live task read "expired". */
+  expiresAt: string;
+  acknowledgedAt: string | null;
+  completedAt: string | null;
+  /** Derived on read: true when a non-terminal task is past expiresAt. */
+  overdue: boolean;
+  /** Normalized packetId; enforced unique for non-terminal records. */
+  uniqueKey: string;
+  createdBy: string;
+  createdById: string;
+  updatedBy: string;
+  createdAt: string;
+  updatedAt: string;
+  version: number;
+}
+
 export interface ResearchEntry {
   id: string;
   title: string;
@@ -104,7 +158,7 @@ export interface ActivityEntry {
   actorName: string;
   actorRole: Role;
   action: string;
-  entityType: "project" | "category" | "agent" | "research";
+  entityType: "project" | "category" | "agent" | "research" | "task";
   entityId: string;
   summary: string;
   changedFields: string[];
@@ -118,6 +172,23 @@ export interface ResearchInput {
   keyFindings?: unknown;
   sources?: unknown;
   tags?: unknown;
+  [key: string]: unknown;
+}
+
+export interface TaskInput {
+  packetId?: unknown;
+  title?: unknown;
+  assignedTo?: unknown;
+  projectId?: unknown;
+  scope?: unknown;
+  payload?: unknown;
+  instructions?: unknown;
+  stopRules?: unknown;
+  evidenceRequired?: unknown;
+  status?: unknown;
+  result?: unknown;
+  blockers?: unknown;
+  etaMinutes?: unknown;
   [key: string]: unknown;
 }
 
