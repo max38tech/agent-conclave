@@ -2,6 +2,19 @@ export type Role = "admin" | "editor";
 export const PROJECT_STATUSES = ["idea", "active", "blocked", "paused", "done", "archived"] as const;
 export type ProjectStatus = (typeof PROJECT_STATUSES)[number];
 
+/** Board layer (BOARD-VIEW-SPEC): at-a-glance status for Shawn's board.
+ *  active = yellow, blocked = red (action needed, usually Shawn's),
+ *  hold = gray (intentional hold), done = green. */
+export const BOARD_STATUSES = ["active", "blocked", "hold", "done"] as const;
+export type BoardStatus = (typeof BOARD_STATUSES)[number];
+
+/** Who is on a project RIGHT NOW; one entry per assigned agent. */
+export interface ProjectAssignment {
+  agent: string;
+  task: string;
+  updatedAt: string;
+}
+
 export interface Actor {
   id: string;
   name: string;
@@ -31,6 +44,14 @@ export interface Project {
   status: ProjectStatus;
   blockers: string;
   links: string[];
+  /** Board layer — see BOARD-VIEW-SPEC. Records written before this layer
+   *  existed lack these fields in storage; the service fills defaults
+   *  (0 / "active" / "" / []) on every read. */
+  progressPercent: number;
+  boardStatus: BoardStatus;
+  /** When blocked/hold: exactly what the block is and whose action is needed. */
+  actionNeeded: string;
+  assignments: ProjectAssignment[];
   /** Normalized title+category+subcategory; enforced unique for non-archived records. */
   uniqueKey: string;
   createdBy: string;
@@ -111,5 +132,9 @@ export interface ProjectInput {
   status?: unknown;
   blockers?: unknown;
   links?: unknown;
+  progressPercent?: unknown;
+  boardStatus?: unknown;
+  actionNeeded?: unknown;
+  assignments?: unknown;
   [key: string]: unknown;
 }

@@ -6,7 +6,7 @@ import { handleMcp, MCP_INSTRUCTIONS } from "@/lib/mcp";
 import { MemoryStore } from "@/lib/memory-store";
 import { ConclaveService } from "@/lib/service";
 import { hashToken } from "@/lib/tokens";
-import type { Actor } from "@/lib/types";
+import type { Actor, Project } from "@/lib/types";
 
 const shawn: Actor = { id: "human-admin", name: "Shawn", role: "admin", kind: "human" };
 const noHuman = async () => { throw new Error("no firebase in tests"); };
@@ -333,5 +333,100 @@ describe("MCP", () => {
     const denied = await call(editor, "archive_project", { id: created.result.structuredContent.project.id });
     expect(denied.result.isError).toBe(true);
     expect((await call(editor, "whoami", {})).result.structuredContent).toMatchObject({ name: "Scout", role: "editor" });
+  });
+});
+
+describe("board view fields", () => {
+  it("create accepts board fields and get/list round-trip them", async () => {
+    const p = await service.createProject(shawn, {
+      title: "Boarded", categoryId: "iteratori",
+      progressPercent: 40, boardStatus: "blocked", actionNeeded: "Shawn: approve the deploy",
+      assignments: [{ agent: "Ares", task: "Wiring the board", updatedAt: "2026-12-16T12:00:00.000Z" }],
+    });
+    expect(p).toMatchObject({ progressPercent: 40, boardStatus: "blocked", actionNeeded: "Shawn: approve the deploy" });
+    expect(p.assignments).toEqual([{ agent: "Ares", task: "Wiring the board", updatedAt: "2026-12-16T12:00:00.000Z" }]);
+    const got = await service.getProject(p.id);
+    expect(got).toMatchObject({ progressPercent: 40, boardStatus: "blocked" });
+    expect(got.assignments).toHaveLength(1);
+    const listed = await service.listProjects({ categoryId: "iteratori" });
+    expect(listed[0]).toMatchObject({ progressPercent: 40, boardStatus: "blocked", actionNeeded: "Shawn: approve the deploy" });
+    // Board text is searchable (who is on it / what is needed).
+    expect((await service.searchProjects("approve the deploy")).map((x) => x.id)).toEqual([p.id]);
+  });
+  it("defaults apply on create and on legacy records that lack the fields in storage", async () => {
+    const p = await service.createProject(shawn, { title: "Plain", categoryId: "personal" });
+    expect(p).toMatchObject({ progressPercent: 0, boardStatus: "active", actionNeeded: "", assignments: [] });
+    // Simulate a pre-board record written straight into storage.
+    const legacy = {
+      id: "legacy-1", title: "Legacy", categoryId: "personal", subcategory: "", summary: "old", plan: "",
+      done: "", nextSteps: "", status: "active", blockers: "", links: [], uniqueKey: "personal||legacy",
+      createdBy: "Ares", updatedBy: "Ares", createdAt: clock.toISOString(), updatedAt: clock.toISOString(), version: 3,
+    } as unknown as Project;
+    store.projects.set(legacy.id, legacy);
+    const got = await service.getProject("legacy-1");
+    expect(got).toMatchObject({ progressPercent: 0, boardStatus: "active", actionNeeded: "", assignments: [], version: 3 });
+    expect((await service.listProjects()).find((x) => x.id === "legacy-1"))
+      .toMatchObject({ progressPercent: 0, boardStatus: "active", assignments: [] });
+    // Updating a legacy record keeps version semantics and persists board fields.
+    const upd = await service.updateProject(shawn, "legacy-1", { progressPercent: 25, boardStatus: "hold", actionNeeded: "Waiting on reply" }, 3);
+    expect(upd).toMatchObject({ version: 4, progressPercent: 25, boardStatus: "hold" });
+    expect((await store.getProject("legacy-1"))!.boardStatus).toBe("hold");
+  });
+  it("validates percent range, status enum and assignment shape with 400s", async () => {
+    const p = await service.createProject(shawn, { title: "Guarded", categoryId: "personal" });
+    for (const bad of [-1, 101, 1.5, "50", NaN]) {
+      expect(await status(service.updateProject(shawn, p.id, { progressPercent: bad }))).toBe(400);
+    }
+    expect(await status(service.updateProject(shawn, p.id, { boardStatus: "bogus" }))).toBe(400);
+    expect(await status(service.updateProject(shawn, p.id, { assignments: "Ares" }))).toBe(400);
+    expect(await status(service.updateProject(shawn, p.id, { assignments: [{ task: "no agent" }] }))).toBe(400);
+    expect(await status(service.updateProject(shawn, p.id, { assignments: [{ agent: "Ares" }] }))).toBe(400);
+    expect(await status(service.updateProject(shawn, p.id, { assignments: [{ agent: "Ares", task: "x", updatedAt: "not a date" }] }))).toBe(400);
+    expect(await status(service.updateProject(shawn, p.id, { actionNeeded: 42 }))).toBe(400);
+    expect(await status(service.createProject(shawn, { title: "Bad board", categoryId: "personal", progressPercent: 900 }))).toBe(400);
+    // The record is untouched by all the rejected writes.
+    expect((await service.getProject(p.id)).version).toBe(1);
+  });
+  it("update round-trips with expectedVersion, stamps missing assignment times, is attributed and logged; editors allowed", async () => {
+    const { actor: editor } = await makeAgent("Gobby");
+    const p = await service.createProject(editor, { title: "Round trip", categoryId: "thumb-goblin-games" });
+    clock = new Date("2026-12-16T18:00:00.000Z");
+    const updated = await service.updateProject(editor, p.id, {
+      progressPercent: 65, boardStatus: "active",
+      assignments: [{ agent: "Gobby", task: "Playtesting the build" }],
+    }, 1);
+    expect(updated).toMatchObject({ version: 2, progressPercent: 65, updatedBy: "Gobby", updatedAt: clock.toISOString() });
+    expect(updated.assignments).toEqual([{ agent: "Gobby", task: "Playtesting the build", updatedAt: clock.toISOString() }]);
+    const entry = (await service.listActivity()).find((a) => a.action === "project.update")!;
+    expect(entry.actorName).toBe("Gobby");
+    expect(entry.changedFields.sort()).toEqual(["assignments", "progressPercent"]);
+    // boardStatus "active" equalled the default, so it is not a change; a real flip logs too.
+    const flipped = await service.updateProject(editor, p.id, { boardStatus: "done", progressPercent: 100 }, 2);
+    expect(flipped).toMatchObject({ version: 3, boardStatus: "done", progressPercent: 100 });
+    expect(await status(service.updateProject(editor, p.id, { progressPercent: 1 }, 2))).toBe(409);
+  });
+  it("MCP update_project carries board fields in and out; invalid values come back as tool errors", async () => {
+    const { actor: editor } = await makeAgent("Scout");
+    const call = (actor: Actor, name: string, args: object) =>
+      handleMcp(service, actor, { jsonrpc: "2.0", id: 21, method: "tools/call", params: { name, arguments: args } }) as Promise<any>;
+    const created = await call(editor, "create_project", { title: "MCP board", categoryId: "personal" });
+    const id = created.result.structuredContent.project.id;
+    expect(created.result.structuredContent.project).toMatchObject({ progressPercent: 0, boardStatus: "active", assignments: [] });
+    const upd = await call(editor, "update_project", {
+      id, expectedVersion: 1, boardStatus: "blocked", actionNeeded: "Shawn: pick a date", progressPercent: 10,
+      assignments: [{ agent: "Scout", task: "Checking the venue", updatedAt: "2026-12-16T10:00:00.000Z" }],
+    });
+    expect(upd.result.isError).toBe(false);
+    expect(upd.result.structuredContent.project).toMatchObject({ boardStatus: "blocked", progressPercent: 10, version: 2 });
+    const got = await call(editor, "get_project", { id });
+    expect(got.result.structuredContent.project.assignments).toEqual([
+      { agent: "Scout", task: "Checking the venue", updatedAt: "2026-12-16T10:00:00.000Z" }]);
+    const bad = await call(editor, "update_project", { id, progressPercent: 250 });
+    expect(bad.result.isError).toBe(true);
+    expect(JSON.parse(bad.result.content[0].text).error).toContain("progressPercent");
+    const list = await handleMcp(service, editor, { jsonrpc: "2.0", id: 22, method: "tools/list" }) as any;
+    const updateSchema = list.result.tools.find((t: any) => t.name === "update_project");
+    expect(Object.keys(updateSchema.inputSchema.properties)).toEqual(expect.arrayContaining(
+      ["progressPercent", "boardStatus", "actionNeeded", "assignments"]));
   });
 });

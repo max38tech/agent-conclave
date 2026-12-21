@@ -3,11 +3,14 @@ import { badRequest, conflict, forbidden, notFound } from "./errors";
 import type { Store } from "./store";
 import { generateAgentToken, hashToken } from "./tokens";
 import {
+  BOARD_STATUSES,
   PROJECT_STATUSES,
   type Actor,
   type AgentPublic,
+  type BoardStatus,
   type Category,
   type Project,
+  type ProjectAssignment,
   type ProjectInput,
   type ProjectStatus,
   type ResearchEntry,
@@ -30,7 +33,24 @@ export const normalize = (s: string) =>
 export const uniqueKeyFor = (title: string, categoryId: string, subcategory: string) =>
   `${categoryId}|${normalize(subcategory)}|${normalize(title)}`;
 
-const EDITABLE = ["title", "categoryId", "subcategory", "summary", "plan", "done", "nextSteps", "status", "blockers", "links"] as const;
+const EDITABLE = ["title", "categoryId", "subcategory", "summary", "plan", "done", "nextSteps", "status", "blockers", "links",
+  "progressPercent", "boardStatus", "actionNeeded", "assignments"] as const;
+
+/** Board-layer defaults for records written before the layer existed. */
+export const BOARD_DEFAULTS = { progressPercent: 0, boardStatus: "active" as BoardStatus, actionNeeded: "", assignments: [] as ProjectAssignment[] };
+
+/** Fill board fields on a stored record; anything missing or malformed in
+ *  storage falls back to the defaults so legacy records render sanely. */
+export function withBoardDefaults(p: Project): Project {
+  const okPercent = typeof p.progressPercent === "number" && Number.isInteger(p.progressPercent) && p.progressPercent >= 0 && p.progressPercent <= 100;
+  return {
+    ...p,
+    progressPercent: okPercent ? p.progressPercent : BOARD_DEFAULTS.progressPercent,
+    boardStatus: (BOARD_STATUSES as readonly string[]).includes(p.boardStatus) ? p.boardStatus : BOARD_DEFAULTS.boardStatus,
+    actionNeeded: typeof p.actionNeeded === "string" ? p.actionNeeded : BOARD_DEFAULTS.actionNeeded,
+    assignments: Array.isArray(p.assignments) ? p.assignments : [],
+  };
+}
 
 function str(value: unknown, field: string, max = 20000): string {
   if (value === undefined || value === null) return "";
@@ -79,6 +99,43 @@ function status(value: unknown, fallback: ProjectStatus): ProjectStatus {
     throw badRequest(`status must be one of: ${PROJECT_STATUSES.join(", ")}`);
   }
   return value as ProjectStatus;
+}
+function progressPercent(value: unknown, fallback: number): number {
+  if (value === undefined || value === null) return fallback;
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > 100) {
+    throw badRequest("progressPercent must be an integer between 0 and 100");
+  }
+  return value;
+}
+function boardStatus(value: unknown, fallback: BoardStatus): BoardStatus {
+  if (value === undefined || value === null || value === "") return fallback;
+  if (typeof value !== "string" || !(BOARD_STATUSES as readonly string[]).includes(value)) {
+    throw badRequest(`boardStatus must be one of: ${BOARD_STATUSES.join(", ")}`);
+  }
+  return value as BoardStatus;
+}
+function assignments(value: unknown, nowIso: string): ProjectAssignment[] {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value) || value.length > 25) throw badRequest("assignments must be an array of at most 25 entries");
+  return value.map((v, i) => {
+    if (typeof v !== "object" || v === null || Array.isArray(v)) {
+      throw badRequest(`assignments[${i}] must be an object like {agent, task, updatedAt}`);
+    }
+    const a = v as Record<string, unknown>;
+    const agent = str(a.agent, `assignments[${i}].agent`, 80);
+    if (!agent) throw badRequest(`assignments[${i}].agent is required`);
+    const task = str(a.task, `assignments[${i}].task`, 1000);
+    if (!task) throw badRequest(`assignments[${i}].task is required`);
+    // updatedAt is optional on write; the server stamps it when absent.
+    let updatedAt = nowIso;
+    if (a.updatedAt !== undefined && a.updatedAt !== null && a.updatedAt !== "") {
+      if (typeof a.updatedAt !== "string" || Number.isNaN(Date.parse(a.updatedAt))) {
+        throw badRequest(`assignments[${i}].updatedAt must be an ISO timestamp`);
+      }
+      updatedAt = new Date(a.updatedAt).toISOString();
+    }
+    return { agent, task, updatedAt };
+  });
 }
 export function slugify(name: string): string {
   return normalize(name).replace(/\s+/g, "-").slice(0, 64);
@@ -154,7 +211,7 @@ export class ConclaveService {
 
   // ---- projects ---------------------------------------------------------
   async listProjects(query: ProjectQuery = {}): Promise<Project[]> {
-    let projects = await this.store.listProjects();
+    let projects = (await this.store.listProjects()).map(withBoardDefaults);
     if (!query.includeArchived && query.status !== "archived") projects = projects.filter((p) => p.status !== "archived");
     if (query.categoryId) projects = projects.filter((p) => p.categoryId === query.categoryId);
     if (query.subcategory) projects = projects.filter((p) => normalize(p.subcategory) === normalize(query.subcategory!));
@@ -162,7 +219,8 @@ export class ConclaveService {
     if (query.q?.trim()) {
       const terms = normalize(query.q).split(" ").filter(Boolean);
       projects = projects.filter((p) => {
-        const hay = normalize([p.title, p.subcategory, p.summary, p.plan, p.done, p.nextSteps, p.blockers, p.categoryId, p.status].join(" "));
+        const hay = normalize([p.title, p.subcategory, p.summary, p.plan, p.done, p.nextSteps, p.blockers, p.categoryId, p.status,
+          p.actionNeeded, p.assignments.map((a) => `${a.agent} ${a.task}`).join(" ")].join(" "));
         return terms.every((t) => hay.includes(t));
       });
     }
@@ -175,7 +233,7 @@ export class ConclaveService {
   async getProject(id: string) {
     const p = await this.store.getProject(id);
     if (!p) throw notFound(`Project ${id} not found`);
-    return p;
+    return withBoardDefaults(p);
   }
   private async requireCategory(id: string) {
     if (!id) throw badRequest("categoryId is required");
@@ -199,6 +257,10 @@ export class ConclaveService {
       done: str(input.done, "done"), nextSteps: str(input.nextSteps, "nextSteps"),
       status: status(input.status, "active"), blockers: str(input.blockers, "blockers"),
       links: links(input.links),
+      progressPercent: progressPercent(input.progressPercent, BOARD_DEFAULTS.progressPercent),
+      boardStatus: boardStatus(input.boardStatus, BOARD_DEFAULTS.boardStatus),
+      actionNeeded: str(input.actionNeeded, "actionNeeded", 2000),
+      assignments: assignments(input.assignments, at),
       uniqueKey: uniqueKeyFor(title, categoryId, subcategory),
       createdBy: actor.name, updatedBy: actor.name, createdAt: at, updatedAt: at, version: 1,
     };
@@ -228,7 +290,10 @@ export class ConclaveService {
       const value =
         field === "links" ? links(input.links)
         : field === "status" ? status(input.status, current.status)
-        : str(input[field], field, field === "title" ? 300 : field === "categoryId" ? 64 : field === "subcategory" ? 200 : 20000);
+        : field === "progressPercent" ? progressPercent(input.progressPercent, current.progressPercent)
+        : field === "boardStatus" ? boardStatus(input.boardStatus, current.boardStatus)
+        : field === "assignments" ? assignments(input.assignments, this.iso())
+        : str(input[field], field, field === "title" ? 300 : field === "categoryId" ? 64 : field === "subcategory" ? 200 : field === "actionNeeded" ? 2000 : 20000);
       if (JSON.stringify(value) !== JSON.stringify(current[field])) {
         (next as unknown as Record<string, unknown>)[field] = value;
         changed.push(field);

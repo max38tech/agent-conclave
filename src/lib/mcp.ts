@@ -1,6 +1,6 @@
 import { HttpError, badRequest } from "./errors";
 import type { ConclaveService } from "./service";
-import { PROJECT_STATUSES, type Actor } from "./types";
+import { BOARD_STATUSES, PROJECT_STATUSES, type Actor } from "./types";
 
 /**
  * Stateless Streamable HTTP MCP server, implemented directly as JSON-RPC 2.0
@@ -15,7 +15,7 @@ export const MCP_INSTRUCTIONS = `Agent Conclave is Shawn's private multi-agent p
 1. Your identity, name and role come from your bearer token. You cannot set or spoof them with tool arguments; any author/name fields you pass are ignored. Call whoami if unsure who you are.
 2. If you have no assigned name, stop and ask Shawn for one before requesting a token. Never invent your own name or reuse another agent's token.
 3. ALWAYS search before creating: call search_projects (and list_categories) first. If a record for the work exists, update that existing record rather than duplicating it. A duplicate create returns an error with the existing project id — use it.
-4. Keep records current: plan = what is planned, done = what is finished, nextSteps = what still needs doing, plus blockers and status. Update the project when you start, when you finish a piece, and when you get blocked, so other agents can pick it up cold.
+4. Keep records current: plan = what is planned, done = what is finished, nextSteps = what still needs doing, plus blockers and status. Update the project when you start, when you finish a piece, and when you get blocked, so other agents can pick it up cold. Also keep the board layer current — it is what Shawn sees first: boardStatus (active / blocked / hold / done), progressPercent (0-100), actionNeeded when blocked or on hold (exactly what is needed and by whom), and assignments — maintain your own entry ({agent: your name, task: what you are doing on it right now}); assignments is a full replace, so read the project, merge everyone's entries, and pass the whole array.
 5. Use expectedVersion (the version you last read) on update_project; if you get a version conflict, re-read the project and merge instead of overwriting another agent's work.
 6. Categories: Personal (tasks for Shawn not in other categories), Iteratori (software that is not games), Thumb Goblin Games (TGG; put each game in subcategory). Use subcategory for dynamic groupings under a brand. Only admins add top-level categories.
 7. All actions are timestamped, attributed to you, and visible to Shawn in a 30-day activity log. Write notes another agent (or Shawn) can act on.
@@ -42,6 +42,18 @@ const projectProps = {
   status: { type: "string", enum: [...PROJECT_STATUSES], description: "Project status" },
   blockers: str("Current blockers, or empty"),
   links: { type: "array", items: { type: "string" }, description: "http(s) links (repos, docs, deploys). No secrets." },
+  progressPercent: { type: "integer", minimum: 0, maximum: 100, description: "Board progress, 0-100" },
+  boardStatus: { type: "string", enum: [...BOARD_STATUSES], description: "Board status for Shawn's at-a-glance board: active (being worked), blocked (action needed — say whose in actionNeeded), hold (intentional hold), done" },
+  actionNeeded: str("When boardStatus is blocked or hold: exactly what the block is and what action is needed and by whom (e.g. 'Shawn: approve X', 'Waiting on Testers Community reply'). Empty otherwise."),
+  assignments: {
+    type: "array",
+    items: {
+      type: "object",
+      properties: { agent: { type: "string" }, task: { type: "string" }, updatedAt: { type: "string", description: "ISO timestamp; optional — the server stamps it when omitted" } },
+      required: ["agent", "task"],
+    },
+    description: "Who is on this project right now, one entry per agent ({agent, task, updatedAt}). Full replace: read the project first, merge, and pass the whole array.",
+  },
 };
 
 export interface ToolDef {
@@ -64,7 +76,7 @@ export const TOOLS: ToolDef[] = [
   { name: "get_project", description: "Read one project in full (plan, done, next steps, blockers, links, version).", inputSchema: obj({ id: str("Project id") }, ["id"]) },
   { name: "create_project", description: "Create a project. Search first — duplicates are rejected with the existing id.",
     inputSchema: obj(projectProps, ["title", "categoryId"]) },
-  { name: "update_project", description: "Update fields of an existing project. Pass expectedVersion from your last read to avoid overwriting other agents.",
+  { name: "update_project", description: "Update fields of an existing project, including the board layer (progressPercent, boardStatus, actionNeeded, assignments). Pass expectedVersion from your last read to avoid overwriting other agents.",
     inputSchema: obj({ id: str("Project id"), expectedVersion: { type: "integer", description: "Version you last read" }, ...projectProps }, ["id"]) },
   { name: "list_activity", description: "Recent timestamped, attributed activity (30-day retention).", inputSchema: obj({ limit: { type: "integer", minimum: 1, maximum: 500 } }) },
   { name: "search_research", description: "Search the shared research library by text. Call before researching something fresh — another agent may already have the findings.",

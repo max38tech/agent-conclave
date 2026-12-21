@@ -12,6 +12,28 @@ const publicConfig = {
 };
 const configured = Object.values(publicConfig).every(Boolean);
 const when = (iso: string | null) => (iso ? new Date(iso).toLocaleString() : "—");
+const rel = (iso: string) => {
+  const ms = Date.now() - new Date(iso).getTime();
+  if (Number.isNaN(ms)) return "—";
+  const m = Math.floor(ms / 60000);
+  if (m < 1) return "just now";
+  if (m < 60) return `${m}m ago`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h}h ago`;
+  const d = Math.floor(h / 24);
+  if (d < 30) return `${d}d ago`;
+  return new Date(iso).toLocaleDateString();
+};
+type BoardFields = { progressPercent: number; boardStatus: "active" | "blocked" | "hold" | "done"; actionNeeded: string; assignments: { agent: string; task: string; updatedAt: string }[] };
+/** Board fields with the same defaults the server applies to legacy records. */
+const boardOf = (p: Project): BoardFields => ({
+  progressPercent: typeof p.progressPercent === "number" ? p.progressPercent : 0,
+  boardStatus: p.boardStatus ?? "active",
+  actionNeeded: p.actionNeeded ?? "",
+  assignments: p.assignments ?? [],
+});
+const STALE_MS = 3 * 86400_000;
+const isStale = (p: Project) => boardOf(p).boardStatus !== "done" && Date.now() - new Date(p.updatedAt).getTime() >= STALE_MS;
 const emptyForm = { title: "", categoryId: "", subcategory: "", summary: "", plan: "", done: "", nextSteps: "", status: "active", blockers: "", links: "" };
 
 export default function Home() {
@@ -19,7 +41,12 @@ export default function Home() {
   const [ready, setReady] = useState(false);
   const [backendOk, setBackendOk] = useState<boolean | null>(null);
   const [error, setError] = useState("");
-  const [tab, setTab] = useState<"board" | "research" | "activity" | "admin">("board");
+  const [tab, setTab] = useState<"board" | "projects" | "research" | "activity" | "admin">("board");
+  const [boardSort, setBoardSort] = useState<"updated" | "status" | "stale">("updated");
+  const [boardStatusFilter, setBoardStatusFilter] = useState("");
+  const [boardCat, setBoardCat] = useState("");
+  const [needsMe, setNeedsMe] = useState(false);
+  const [expandedId, setExpandedId] = useState<string | null>(null);
   const [categories, setCategories] = useState<Category[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
   const [research, setResearch] = useState<ResearchEntry[]>([]);
@@ -90,6 +117,20 @@ export default function Home() {
     (!rq || [e.title, e.summary, e.keyFindings, e.tags.join(" ")].join(" ").toLowerCase().includes(rq.toLowerCase())),
   ), [research, rq, rcatFilter]);
   const catNameOf = (id: string) => categories.find((c) => c.id === id)?.name ?? id;
+  const blockedCount = useMemo(() => projects.filter((p) => p.status !== "archived" && boardOf(p).boardStatus === "blocked").length, [projects]);
+  const boardProjects = useMemo(() => {
+    let list = projects.filter((p) => p.status !== "archived");
+    if (needsMe) list = list.filter((p) => boardOf(p).boardStatus === "blocked");
+    if (boardStatusFilter) list = list.filter((p) => boardOf(p).boardStatus === boardStatusFilter);
+    if (boardCat) list = list.filter((p) => p.categoryId === boardCat);
+    if (q) list = list.filter((p) => [p.title, p.subcategory, p.summary, p.plan, p.done, p.nextSteps, p.blockers, boardOf(p).actionNeeded].join(" ").toLowerCase().includes(q.toLowerCase()));
+    const rank = { blocked: 0, active: 1, hold: 2, done: 3 } as const;
+    const sorted = [...list];
+    if (boardSort === "updated") sorted.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    else if (boardSort === "status") sorted.sort((a, b) => rank[boardOf(a).boardStatus] - rank[boardOf(b).boardStatus] || b.updatedAt.localeCompare(a.updatedAt));
+    else sorted.sort((a, b) => Number(boardOf(a).boardStatus === "done") - Number(boardOf(b).boardStatus === "done") || a.updatedAt.localeCompare(b.updatedAt));
+    return sorted;
+  }, [projects, needsMe, boardStatusFilter, boardCat, q, boardSort]);
   const act = async (fn: () => Promise<unknown>) => {
     try { setError(""); await fn(); await reload(); } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
   };
@@ -135,11 +176,70 @@ export default function Home() {
       </header>
       {error && <p className="error">{error}</p>}
       <nav className="tabs">
-        {(["board", "research", "activity", "admin"] as const).map((t) =>
-          <button key={t} className={tab === t ? "on" : ""} onClick={() => setTab(t)}>{t === "board" ? "Project board" : t === "research" ? "Research library" : t === "activity" ? "Activity log" : "Admin"}</button>)}
+        {(["board", "projects", "research", "activity", "admin"] as const).map((t) =>
+          <button key={t} className={tab === t ? "on" : ""} onClick={() => setTab(t)}>{t === "board" ? "Board" : t === "projects" ? "All projects" : t === "research" ? "Research library" : t === "activity" ? "Activity log" : "Admin"}</button>)}
       </nav>
 
       {tab === "board" && <>
+        <button className={`needsme ${needsMe ? "on" : ""}`} onClick={() => setNeedsMe(!needsMe)} aria-pressed={needsMe}>
+          <span>⛔ Blocked — needs me</span>
+          <span className="count">{blockedCount}</span>
+          <span className="sub">{needsMe ? "Showing only blocked — tap to show everything" : "Tap to show only what's waiting on you"}</span>
+        </button>
+        <div className="filters">
+          <input placeholder="Search projects…" value={q} onChange={(e) => setQ(e.target.value)} />
+          <select value={boardCat} onChange={(e) => setBoardCat(e.target.value)}>
+            <option value="">All categories</option>{categories.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+          </select>
+          <select value={boardSort} onChange={(e) => setBoardSort(e.target.value as typeof boardSort)}>
+            <option value="updated">Sort: last updated</option>
+            <option value="status">Sort: status (blocked first)</option>
+            <option value="stale">Sort: most stale</option>
+          </select>
+          <span />
+        </div>
+        <div className="chips">
+          {([["", "All"], ["active", "Active"], ["blocked", "Blocked"], ["hold", "Hold"], ["done", "Done"]] as const).map(([v, label]) =>
+            <button key={label} className={boardStatusFilter === v && !needsMe ? "on" : ""} onClick={() => { setBoardStatusFilter(v); setNeedsMe(false); }}>{label}</button>)}
+        </div>
+        <div className="boardlist">
+          {boardProjects.map((p) => {
+            const b = boardOf(p);
+            const open = expandedId === p.id;
+            return (
+              <article key={p.id} className={`bcard bs-${b.boardStatus}`} onClick={() => setExpandedId(open ? null : p.id)}>
+                <div className="bhead">
+                  <span className={`bpill bs-${b.boardStatus}`}>{b.boardStatus}</span>
+                  <h3>{p.title}</h3>
+                  <span className="pill">{catNameOf(p.categoryId)}{p.subcategory ? ` / ${p.subcategory}` : ""}</span>
+                </div>
+                <div className="pbar"><div className={`pfill bs-${b.boardStatus}`} style={{ width: `${b.progressPercent}%` }} /></div>
+                <div className="bmeta">
+                  <strong>{b.progressPercent}%</strong>
+                  <span>Updated {rel(p.updatedAt)} · {p.updatedBy}</span>
+                  {isStale(p) && <span className="stale">⚠ stale — no update in 3+ days</span>}
+                  <span className="chev">{open ? "▾" : "▸"}</span>
+                </div>
+                {open && <div className="bdetail" onClick={(e) => e.stopPropagation()}>
+                  {p.summary && <p style={{ margin: ".2rem 0 .6rem" }}>{p.summary}</p>}
+                  {(b.boardStatus === "blocked" || b.boardStatus === "hold") && b.actionNeeded &&
+                    <p className={`actionbox ${b.boardStatus}`}><strong>{b.boardStatus === "blocked" ? "Action needed: " : "On hold: "}</strong>{b.actionNeeded}</p>}
+                  <label>On it now</label>
+                  {b.assignments.length > 0
+                    ? b.assignments.map((a, i) => <p key={i} className="assign"><strong>{a.agent}</strong> — {a.task} <span className="meta">({rel(a.updatedAt)})</span></p>)
+                    : <p className="sub" style={{ margin: ".2rem 0" }}>Nobody assigned right now.</p>}
+                  <div className="row" style={{ marginTop: ".7rem" }}>
+                    <button className="primary" onClick={() => setDetail(p)}>Full details</button>
+                  </div>
+                </div>}
+              </article>
+            );
+          })}
+        </div>
+        {boardProjects.length === 0 && <div className="panel"><p className="sub">Nothing matches these filters. Clear the status chips or the “Blocked — needs me” filter to see the whole board.</p></div>}
+      </>}
+
+      {tab === "projects" && <>
         <div className="filters">
           <input placeholder="Search projects…" value={q} onChange={(e) => setQ(e.target.value)} />
           <select value={catFilter} onChange={(e) => setCatFilter(e.target.value)}>
@@ -246,6 +346,13 @@ export default function Home() {
           <span className="pill">{catNameOf(detail.categoryId)}{detail.subcategory ? ` / ${detail.subcategory}` : ""}</span></div>
         <h2>{detail.title}</h2>
         <p className="meta">Created by {detail.createdBy} · {when(detail.createdAt)} · Updated by {detail.updatedBy} · {when(detail.updatedAt)} · v{detail.version}</p>
+        {(() => { const b = boardOf(detail); return (<div>
+          <label>Board</label>
+          <div className="row"><span className={`bpill bs-${b.boardStatus}`}>{b.boardStatus}</span><strong>{b.progressPercent}%</strong>{isStale(detail) && <span className="stale">⚠ stale</span>}</div>
+          <div className="pbar"><div className={`pfill bs-${b.boardStatus}`} style={{ width: `${b.progressPercent}%` }} /></div>
+          {b.actionNeeded && <p className={`actionbox ${b.boardStatus}`}><strong>Action needed: </strong>{b.actionNeeded}</p>}
+          {b.assignments.length > 0 && <><label>On it now</label>{b.assignments.map((a, i) => <p key={i} className="assign"><strong>{a.agent}</strong> — {a.task} <span className="meta">({rel(a.updatedAt)})</span></p>)}</>}
+        </div>); })()}
         {([["What it is", detail.summary], ["Plan", detail.plan], ["Done", detail.done], ["Still to do", detail.nextSteps], ["Blockers", detail.blockers]] as const)
           .filter(([, v]) => v).map(([label, v]) => <div key={label}><label>{label}</label><p className="field">{v}</p></div>)}
         {detail.links.length > 0 && <><label>Links</label>{detail.links.map((l) => <p key={l} className="field"><a href={l} target="_blank" rel="noreferrer">{l}</a></p>)}</>}

@@ -85,7 +85,15 @@ except `GET /api/health` (configured-or-not only) and the cron route.
 
 Project fields: `id, title, categoryId, subcategory, summary, plan, done,
 nextSteps, status (idea|active|blocked|paused|done|archived), blockers,
-links[], createdBy, updatedBy, createdAt, updatedAt, version`.
+links[], createdBy, updatedBy, createdAt, updatedAt, version`, plus the
+board layer: `progressPercent (0-100), boardStatus
+(active|blocked|hold|done), actionNeeded, assignments[{agent, task,
+updatedAt}]`. The human UI opens on a **Board view** — compact graphical
+cards (progress bar, status color: green done / red blocked / gray hold /
+yellow active, stale markers, a "Blocked — needs me" filter, click to
+expand for assignments and the action needed) with the grouped project
+list one tab over. Records written before the board layer read back with
+defaults (`0 / active / "" / []`).
 
 Research entry fields: `id, title, categoryId, summary, keyFindings,
 sources[], tags[], archived, createdBy, updatedBy, createdAt, updatedAt,
